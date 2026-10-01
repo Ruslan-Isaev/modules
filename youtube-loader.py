@@ -3,7 +3,7 @@
 # meta pic: https://kappa.lol/21nHvy
 # requires: yt_dlp aiohttp aiofiles mutagen curl_cffi
 
-__version__ = (3, 5, 1)
+__version__ = (3, 5, 4)
 
 import yt_dlp
 import uuid
@@ -13,6 +13,7 @@ import html as html_escaping
 import json
 import random
 import time
+import copy
 import threading
 import asyncio
 import shutil
@@ -40,6 +41,7 @@ from herokutl.tl.functions.account import UpdateNotifySettingsRequest, GetNotify
 from herokutl.tl.types import (
     DocumentAttributeAudio,
     DocumentAttributeFilename,
+    DocumentAttributeVideo,
     InputDialogPeer,
     InputMediaUploadedDocument,
     InputMediaUploadedPhoto,
@@ -85,7 +87,6 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def redact_secrets(text, cookies_text=None, proxy=None):
-    """Вычищает из пользовательских сообщений значения кук/прокси."""
     if not text:
         return text
     out = str(text)
@@ -111,6 +112,7 @@ def redact_secrets(text, cookies_text=None, proxy=None):
 
 
 def clean_error_text(text, cookies_text=None, proxy=None):
+    original = text
     text = ANSI_RE.sub("", str(text))
     text = re.sub(r"^ERROR:\s*", "", text.strip())
     text = re.sub(r"^\[\w+\]\s*[\w.-]+:\s*", "", text)
@@ -123,20 +125,20 @@ def clean_error_text(text, cookies_text=None, proxy=None):
         text,
     )
     text = redact_secrets(text, cookies_text=cookies_text, proxy=proxy)
-    return text.strip()
+    text = text.strip()
+    if not text:
+        text = type(original).__name__ if isinstance(original, BaseException) else "Error"
+    return text
 
 
 
 def cookies_error_message(site_name, robots_url, detail):
-    """Единый текст ошибки нехватки куки — тот же, что при обычной нехватке куки YouTube,
-    плюс явное пояснение, что для этого сайта нужен ВТОРОЙ, отдельный набор куки, добавленный
-    отдельным элементом списка youtube_cookies (рядом с куками YouTube, не вместо них)."""
     return (
         f"{EMOJI_CROSS} <b>Ошибка куки.</b> Просьба вставить куки через команду "
         f"<code>.cfg YouTube-DLD youtube_cookies</code>.\n"
-        f"Если куки YouTube там уже есть — добавьте ещё и куки {site_name} отдельным элементом "
+        f"Если куки YouTube там уже есть - добавьте ещё и куки {site_name} отдельным элементом "
         f"списка («Добавить элемент»): откройте залогиненными <code>{robots_url}</code>, "
-        f"экспортируйте куки тем же Cookie-Editor в формате Netscape и вставьте — нужны оба набора "
+        f"экспортируйте куки тем же Cookie-Editor в формате Netscape и вставьте - нужны оба набора "
         f"сразу, каждый своим элементом.\n\n"
         f"<code>{detail}</code>"
     )
@@ -153,8 +155,6 @@ AUDIO_ONLY_DOMAINS = (
 
 
 def is_audio_only_platform(link):
-    """Площадки, где видео в принципе нет — только звук (VK-аудио/музыка входят отдельной
-    проверкой, у них нет единого домена-паттерна с остальными)."""
     link_lower = (link or "").lower()
     if any(d in link_lower for d in AUDIO_ONLY_DOMAINS):
         return True
@@ -164,9 +164,11 @@ def is_audio_only_platform(link):
 COOKIE_DOMAIN_GROUPS = [
     ("youtube", ("youtube.com",)),
     ("yandex", ("yandex.",)),
+    ("spotify", ("spotify.com",)),
     ("vk", ("vk.com", "vk.ru")),
     ("instagram", ("instagram.com",)),
     ("twitter", ("twitter.com", "x.com")),
+    ("tiktok", ("tiktok.com",)),
 ]
 
 
@@ -179,17 +181,10 @@ def config_cookies_text(cfg_val):
 
 
 def clean_cookies_text(raw_text):
-    """Пользователь обычно вставляет в youtube_cookies весь экспорт Cookie-Editor целиком —
-    десятки кук с посторонних доменов плюс шапка-комментарий. Модулю из этого реально нужны
-    только куки YouTube, Яндекса, VK и Instagram — остальное (и комментарии) выкидываем, а
-    то, что нужно, оставляем сгруппированным в порядке ют → музыка → vk → инста. Строки вида
-    '#HttpOnly_.youtube.com ...' — это НЕ комментарий, а обычная HttpOnly-кука в формате
-    curl/Netscape, отличить их от настоящих комментариев ("# Netscape HTTP Cookie File" и
-    т.п.) можно по числу табов: у настоящей строки куки их всегда 6."""
     if not raw_text:
         return None
 
-    grouped = {"youtube": [], "yandex": [], "vk": [], "instagram": [], "twitter": []}
+    grouped = {"youtube": [], "yandex": [], "spotify": [], "vk": [], "instagram": [], "twitter": [], "tiktok": []}
     for line in raw_text.splitlines():
         stripped = line.rstrip("\r\n")
         if not stripped.strip():
@@ -210,7 +205,10 @@ def clean_cookies_text(raw_text):
                 grouped[group_name].append(normalized_line)
                 break
 
-    ordered_lines = grouped["youtube"] + grouped["yandex"] + grouped["vk"] + grouped["instagram"] + grouped["twitter"]
+    ordered_lines = (
+        grouped["youtube"] + grouped["yandex"] + grouped["spotify"]
+        + grouped["vk"] + grouped["instagram"] + grouped["twitter"] + grouped["tiktok"]
+    )
     if not ordered_lines:
         return None
 
@@ -239,12 +237,13 @@ def extract_video_link(text):
         r"(https?://)?(www\.)?soundcloud\.com/[^\s]+",
         r"(https?://)?(www\.)?bandcamp\.com/[^\s]+",
         r"(https?://)?(www\.)?mixcloud\.com/[^\s]+",
-        r"(https?://)?(www\.)?spotify\.com/(track|album|playlist)/[^\s]+",
+        r"(https?://)?(open\.|www\.)?spotify\.com/(intl-[a-z]{2}(-[a-z]{2})?/)?(track|album|playlist)/[^\s]+",
         r"(https?://)?(www\.)?rutube\.ru/video/[^\s]+",
         r"(https?://)?(www\.)?(vk\.com|vk\.ru)/(video|clip|audio|music)[^\s]+",
         r"(https?://)?(www\.)?ok\.ru/video/[^\s]+",
         r"(https?://)?(www\.)?(cdn\.discordapp\.com|media\.discordapp\.net)/attachments/[^\s]+",
         r"https?://[^\s]+\.(mp4|webm|avi|mkv|mov|flv|m4v|mp3|m4a|wav|flac)(\?[^\s]*)?",
+        r"(https?://)?(www\.)?google\.com/goto\?url=[^\s]+",
     ]
 
     all_matches = []
@@ -294,6 +293,40 @@ def normalize_link(link):
         if mirror in link.lower():
             return re.sub(re.escape(mirror), "instagram.com", link, flags=re.IGNORECASE)
     return link
+
+
+GOOGLE_REDIRECT_RE = re.compile(r"(https?://)?(www\.)?google\.com/goto\?url=[^\s]+", re.IGNORECASE)
+
+
+async def resolve_google_redirect(link):
+    if not link or not GOOGLE_REDIRECT_RE.match(link.strip()):
+        return None
+    url = link if link.lower().startswith("http") else "https://" + link
+    original_url = url
+    try:
+        async with aiohttp.ClientSession() as session:
+            for _ in range(10):
+                try:
+                    async with session.head(
+                        url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=10),
+                    ) as resp:
+                        status = resp.status
+                        location = resp.headers.get("Location")
+                except Exception:
+                    async with session.get(
+                        url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=10),
+                    ) as resp:
+                        status = resp.status
+                        location = resp.headers.get("Location")
+                if status in (301, 302, 303, 307, 308) and location:
+                    url = urllib.parse.urljoin(url, location)
+                    continue
+                break
+    except Exception:
+        return None
+    if url != original_url and "google.com/goto" not in url.lower():
+        return url
+    return None
 
 
 def find_video_link_in_message(message):
@@ -398,6 +431,17 @@ def get_site_emoji_html(url):
     return '<tg-emoji emoji-id="6005986106703613755">🎥</tg-emoji>'
 
 
+EMOJI_VIDEO = get_site_emoji_html("")
+
+
+def message_topic_id(message):
+    try:
+        topic = utils.get_topic(message)
+    except Exception:
+        return None
+    return topic if isinstance(topic, int) else getattr(topic, "id", None)
+
+
 def extract_url_timecode(url):
     match = re.search(r"[?&]t=([0-9hms]+)", url)
     if not match:
@@ -469,11 +513,6 @@ def get_random_user_agent():
 
 
 async def check_proxy_health(proxy, timeout_seconds=5):
-    """Проверяет, что прокси реально работает, а не просто отвечает на TCP-хендшейк. Для
-    HTTP(S)-прокси делаем настоящий CONNECT-туннель к эталонному хосту — мёртвый/«полуживой»
-    прокси, который принимает соединение, но ничего не проксирует, такую проверку не пройдёт.
-    Для SOCKS (которому этот стек напрямую не умеет) остаётся TCP-проверка — она хотя бы
-    отсекает явно недоступные адреса."""
     try:
         parsed = urllib.parse.urlsplit(proxy)
         if not parsed.hostname or not parsed.port:
@@ -528,6 +567,11 @@ SPONSORBLOCK_CATEGORY_IDS = ["sponsor", "interaction", "selfpromo", "intro", "ou
 DEFAULT_SB_CATEGORIES = ["sponsor", "interaction"]
 
 MAX_DOWNLOAD_ATTEMPTS = 10
+LOG_TOPIC_TITLE = "YouTube-DLD Logs"
+LOG_TOPIC_DESCRIPTION = (
+    "📃 Сюда прилетают логи автозагрузки модуля YouTube-DLD "
+    "(тихие сбои: неподдерживаемая ссылка, ошибка скачивания и т.п.)."
+)
 SAVEASBOT_ID = 523131145
 
 FORMAT_STANDARD = (
@@ -620,9 +664,6 @@ async def _ffmpeg_encoder_works(codec_args, timeout_seconds=8):
 
 
 async def probe_hw_encoder():
-    """Пробует реально закодировать тестовый кадр каждым аппаратным энкодером по очереди
-    (NVIDIA → AMD → Intel). Первый, который завёлся — то и есть железо на этой машине.
-    Если не завёлся ни один (нет GPU/дров — обычное дело на голом VPS/в докере) — едем на CPU."""
     for encoder_name in HW_ENCODER_PROBE_ORDER:
         if await _ffmpeg_encoder_works(MEDIUM_COMPRESS_ARGS[encoder_name]):
             return encoder_name
@@ -633,21 +674,14 @@ EMOJI_QUEUE = "<tg-emoji emoji-id=5348557584418750233>🕒</tg-emoji>"
 
 
 class QueueCancelled(Exception):
-    """Пользователь (или кто угодно в чате) удалил сообщение об ожидании в очереди —
-    отменяем эту загрузку, не начиная её."""
     pass
 
 
 class DownloadCancelled(Exception):
-    """.dlstop — юзер сам остановил активную загрузку."""
     pass
 
 
 class DownloadTurnQueue:
-    """FIFO-очередь с видимыми позициями и поддержкой отмены: пока ждёшь своей очереди,
-    в статусе видно место (Видео в очереди(N)...). Если удалить это сообщение, ожидающий
-    сам выпадает из очереди при следующей проверке, и следующие сдвигаются вперёд —
-    защита от OOM (см. release/acquire) остаётся той же: тяжёлые загрузки строго по одной."""
 
     def __init__(self):
         self._waiters = []
@@ -696,12 +730,6 @@ class DownloadTurnQueue:
         self._wake_front()
 
     def cancel_all(self, chat_id=None):
-        """Убирает из очереди записи, которые ещё реально ЖДУТ своей очереди (не забрали
-        event) — или только для chat_id, если он передан. Запись активной загрузки
-        acquire() не убирает из _waiters при выдаче хода (она там и остаётся, просто с
-        set() событием, как "текущий фронт"), поэтому без фильтра по event.is_set() тут
-        задваивался счёт с _active_jobs в .dlstop — одна и та же загрузка считалась
-        и активной, и стоящей в очереди одновременно."""
         removed = []
         for entry in list(self._waiters):
             if entry["event"].is_set():
@@ -728,9 +756,6 @@ class DownloadTurnQueue:
 
 
 async def target_still_exists(message, status_msg):
-    """Проверяет, что сообщение(-я), к которым привязана загрузка, всё ещё существуют — если
-    юзер (или кто угодно в чате) удалил команду/статус посреди скачивания, не будем ни
-    переводить озвучку, ни слать готовое видео в пустоту."""
     try:
         check_id = status_msg.id or message.id
         result = await message.client.get_messages(message.chat_id, ids=check_id)
@@ -740,9 +765,6 @@ async def target_still_exists(message, status_msg):
 
 
 class _MutedStatus:
-    """Заглушка вместо статус-сообщения для тихого авторезюма после краша: .edit()/.delete()
-    просто ничего не делают, чтобы весь обычный код (update_status, quality_downloading и т.д.)
-    работал без единой правки, но ни одного нового сообщения в чат не улетало."""
     id = None
 
     async def edit(self, *args, **kwargs):
@@ -752,19 +774,459 @@ class _MutedStatus:
         return None
 
 
-async def compress_video(input_path, encoder_key, tier="medium", duration_hint=None, on_progress=None, cancel_event=None):
-    """Перегоняет видео в HEVC (или H.264 на софте) по выбранному пресету, аудио — в AAC.
-    Возвращает путь к новому файлу или None, если сжатие не удалось (тогда шлём как скачалось).
-    Довешивает safety-фильтр на чётность сторон — нечётная высота/ширина (нередко у вертикальных
-    Shorts) иначе может отправить кодировщик в артефакты или вовсе уронить его.
-    on_progress(eta_seconds) — тот же принцип, что и для скачивания: -progress pipe:1 отдаёт
-    машиночитаемый прогресс (out_time_ms, speed), по ним считаем оставшееся время и троттлим
-    коллбек до раза в 3 секунды, чтобы не долбить правками сообщения.
-    cancel_event — .dlstop: раньше отмена проверялась только внутри yt-dlp прогресс-хука,
-    то есть только во время самого скачивания — если юзер жал .dlstop уже на этапе сжатия,
-    ничего не происходило, и видео всё равно прилетало через несколько секунд."""
+class DownloadEtaTracker:
+    WINDOW_SECONDS = 30.0
+    MIN_ELAPSED = 12.0
+    MIN_WINDOW = 8.0
+    MIN_FRACTION = 0.03
+    MIN_BYTES = 4 * 1024 * 1024
+    SAMPLE_GAP = 2.0
+    STABLE_SAMPLES = 4
+    STABLE_TOLERANCE = 0.25
+    REBASE_TOLERANCE = 0.6
+    REBASE_SAMPLES = 3
+
+    def __init__(self):
+        self.plan_total = None
+        self.plan_streams = None
+        self.reset()
+
+    def reset(self):
+        self.files = {}
+        self.samples = []
+        self.finishes = []
+        self.first_byte_ts = None
+        self.last_sample_ts = 0.0
+        self.finish_est = None
+        self.off_count = 0
+
+    def set_plan(self, info):
+        formats = info.get("requested_formats") or [info]
+        duration = info.get("duration")
+        total = 0
+        for fmt in formats:
+            size = fmt.get("filesize") or fmt.get("filesize_approx")
+            if not size:
+                tbr = fmt.get("tbr") or fmt.get("abr") or fmt.get("vbr")
+                if tbr and duration:
+                    size = float(tbr) * 125.0 * float(duration)
+            if not size:
+                total = None
+                break
+            total += size
+        self.plan_total = total
+        self.plan_streams = len(formats)
+
+    def feed(self, d, now):
+        key = d.get("filename") or d.get("tmpfilename") or "-"
+        status = d.get("status")
+        done = d.get("downloaded_bytes") or 0
+        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+        entry = self.files.setdefault(key, {"done": 0, "total": 0, "finished": False})
+        if status == "finished":
+            entry["finished"] = True
+            entry["done"] = max(done, total, entry["done"])
+            entry["total"] = max(total, done, entry["total"])
+        else:
+            entry["done"] = max(done, entry["done"])
+            if total:
+                entry["total"] = total
+        if self.first_byte_ts is None and done:
+            self.first_byte_ts = now
+        if status != "finished" and now - self.last_sample_ts >= 0.5:
+            self.last_sample_ts = now
+            self.samples.append((now, self._overall_done()))
+            cutoff = now - self.WINDOW_SECONDS
+            while len(self.samples) > 2 and self.samples[0][0] < cutoff:
+                self.samples.pop(0)
+
+    def _overall_done(self):
+        return sum(item["done"] for item in self.files.values())
+
+    def _overall_total(self):
+        seen_total = sum(max(item["total"], item["done"]) for item in self.files.values())
+        if not self.plan_streams or not self.files:
+            return None
+        if len(self.files) >= self.plan_streams:
+            return seen_total or None
+        if self.plan_total:
+            return max(self.plan_total, seen_total)
+        return None
+
+    def estimate(self, now):
+        if self.first_byte_ts is None or len(self.samples) < 2:
+            return None
+        total = self._overall_total()
+        if not total:
+            return None
+        done = self._overall_done()
+        if done >= total:
+            return None
+        if now - self.first_byte_ts < self.MIN_ELAPSED:
+            return None
+        if done < self.MIN_BYTES and done / total < self.MIN_FRACTION:
+            return None
+        t0, b0 = self.samples[0]
+        t1, b1 = self.samples[-1]
+        if t1 - t0 < self.MIN_WINDOW or b1 <= b0:
+            return None
+        rate = (b1 - b0) / (t1 - t0)
+        finish = now + (total - done) / rate
+        if now - (self.finishes[-1][0] if self.finishes else 0.0) >= self.SAMPLE_GAP:
+            self.finishes.append((now, finish))
+            if len(self.finishes) > 12:
+                self.finishes.pop(0)
+        if self.finish_est is None:
+            if len(self.finishes) < self.STABLE_SAMPLES:
+                return None
+            recent = [item[1] for item in self.finishes[-self.STABLE_SAMPLES:]]
+            remaining = max(1.0, sorted(recent)[len(recent) // 2] - now)
+            if max(recent) - min(recent) > self.STABLE_TOLERANCE * remaining:
+                return None
+            self.finish_est = sorted(recent)[len(recent) // 2]
+        else:
+            remaining = max(1.0, self.finish_est - now)
+            if abs(finish - self.finish_est) > self.REBASE_TOLERANCE * remaining and abs(finish - self.finish_est) > 20:
+                self.off_count += 1
+                if self.off_count >= self.REBASE_SAMPLES:
+                    recent = [item[1] for item in self.finishes[-self.REBASE_SAMPLES:]]
+                    self.finish_est = sorted(recent)[len(recent) // 2]
+                    self.off_count = 0
+            else:
+                self.off_count = 0
+                self.finish_est = 0.85 * self.finish_est + 0.15 * finish
+        return max(0.0, self.finish_est - now)
+
+
+class EtaTrend:
+    DROPS_NEEDED = 3
+    HIDDEN_RISE = 1.0
+    SHOWN_RISE_MIN = 3.0
+    SHOWN_RISE_FRACTION = 0.05
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.last = None
+        self.drops = 0
+        self.confident = False
+
+    def feed(self, eta):
+        if eta is None:
+            return None
+        if self.last is None:
+            self.last = eta
+            return None
+        previous = self.last
+        self.last = eta
+        if self.confident:
+            if eta - previous > max(self.SHOWN_RISE_MIN, self.SHOWN_RISE_FRACTION * previous):
+                self.confident = False
+                self.drops = 0
+                return None
+            return eta
+        if eta - previous > self.HIDDEN_RISE:
+            self.drops = 0
+            return None
+        if eta < previous:
+            self.drops += 1
+            if self.drops >= self.DROPS_NEEDED:
+                self.confident = True
+                return eta
+        return None
+
+
+INLINE_STATUS_ROTATE_SECONDS = 570
+INLINE_STATUS_SHORT_ETA_SECONDS = 60
+INLINE_STATUS_OPEN_TIMEOUT = 25
+INLINE_STATUS_BLOCK_SECONDS = 300
+
+
+def build_inline_proxy(message):
+    proxy = copy.copy(message)
+    header = None
+    reply_header = getattr(message, "reply_to", None)
+    if reply_header is not None and getattr(reply_header, "forum_topic", False):
+        topic_id = reply_header.reply_to_top_id or reply_header.reply_to_msg_id
+        header = tl_types.MessageReplyHeader(reply_to_msg_id=topic_id, forum_topic=True)
+    proxy.reply_to = header
+    return proxy
+
+
+def to_bot_chat_id(chat_id):
+    text = str(chat_id)
+    if text.startswith("-100"):
+        return int(text)
+    return int(f"-100{abs(int(chat_id))}")
+
+
+class InlineStatus:
+
+    def __init__(self, module, message):
+        self._module = module
+        self._message = message
+        self._form = None
+        self._msg_id = None
+        self._born = 0.0
+        self._frozen = False
+        self._deleted = False
+        self._gone = False
+        self._last_text = None
+        self._retry_after = 0.0
+        self._lock = asyncio.Lock()
+        self.client = message.client
+        self.peer_id = message.peer_id
+        self.chat_id = message.chat_id
+        self.out = True
+        self.via_bot_id = None
+        self.fwd_from = None
+
+    @property
+    def id(self):
+        return self._msg_id
+
+    async def open(self, text):
+        async with self._lock:
+            return await self._open(text)
+
+    async def _open(self, text):
+        try:
+            form = await asyncio.wait_for(
+                self._module.inline.form(
+                    text=text,
+                    message=build_inline_proxy(self._message),
+                    silent=True,
+                ),
+                timeout=INLINE_STATUS_OPEN_TIMEOUT,
+            )
+        except Exception as open_err:
+            logger.warning(f"Inline status open failed: {type(open_err).__name__}: {open_err}")
+            return False
+        if not form:
+            return False
+        msg_id = (getattr(form, "form", None) or {}).get("message_id")
+        if not msg_id:
+            try:
+                await form.delete()
+            except Exception:
+                pass
+            return False
+        self._form = form
+        self._msg_id = msg_id
+        self._born = time.monotonic()
+        self._frozen = False
+        self._gone = False
+        self._last_text = text
+        return True
+
+    async def _exists(self):
+        if not self._msg_id:
+            return False
+        try:
+            found = await self.client.get_messages(self.peer_id, ids=self._msg_id)
+            return found is not None
+        except Exception:
+            return True
+
+    async def _try_edit(self, text):
+        try:
+            ok = await self._form.edit(text)
+        except Exception:
+            return False
+        if ok:
+            self._last_text = text
+        return bool(ok)
+
+    async def _delete_id(self, msg_id):
+        if not msg_id:
+            return
+        try:
+            await self.client.delete_messages(self.peer_id, msg_id)
+        except Exception:
+            pass
+
+    async def _rotate(self, text):
+        if time.monotonic() < self._retry_after:
+            return False
+        if not await self._exists():
+            self._gone = True
+            return False
+        old_id = self._msg_id
+        if not await self._open(text):
+            self._retry_after = time.monotonic() + 30
+            return False
+        await self._delete_id(old_id)
+        return True
+
+    async def edit(self, text, *args, eta=None, plain=None, **kwargs):
+        parse_mode = kwargs.pop("parse_mode", None)
+        if callable(parse_mode):
+            try:
+                text = html_escaping.escape(parse_mode(text)[0])
+            except Exception:
+                pass
+        async with self._lock:
+            if self._deleted or self._gone:
+                return None
+            if self._frozen and eta is not None:
+                return None
+            if text == self._last_text:
+                return self
+            aged = (time.monotonic() - self._born) >= INLINE_STATUS_ROTATE_SECONDS
+            if self._frozen or aged:
+                if not self._frozen and eta is not None and eta < INLINE_STATUS_SHORT_ETA_SECONDS:
+                    if plain is None:
+                        self._frozen = True
+                        return self
+                    if plain == self._last_text or await self._try_edit(plain):
+                        self._frozen = True
+                        return self
+                await self._rotate(text)
+                return self
+            if not await self._try_edit(text):
+                await self._rotate(text)
+            return self
+
+    async def ensure_landed(self, text):
+        async with self._lock:
+            if self._deleted or self._last_text == text:
+                return True
+            try:
+                reply_header = build_inline_proxy(self._message).reply_to
+                topic_id = getattr(reply_header, "reply_to_msg_id", None) if reply_header is not None else None
+                await self.client.send_message(
+                    self.peer_id, text, parse_mode="HTML",
+                    **({"reply_to": topic_id} if topic_id else {}),
+                )
+            except Exception as send_err:
+                logger.warning(f"Финальный статус не доставлен: {type(send_err).__name__}: {send_err}")
+                return False
+            self._last_text = text
+            self._gone = True
+            await self._delete_id(self._msg_id)
+            return True
+
+    async def delete(self, *args, **kwargs):
+        async with self._lock:
+            if self._deleted:
+                return None
+            self._deleted = True
+            await self._delete_id(self._msg_id)
+        return None
+
+
+def is_not_modified_error(err):
+    return type(err).__name__ == "MessageNotModifiedError" or "message was not modified" in str(err).lower()
+
+
+async def status_edit(status, text, eta=None, plain=None):
+    if isinstance(status, InlineStatus):
+        return await status.edit(text, eta=eta, plain=plain)
+    try:
+        return await status.edit(text)
+    except Exception as edit_err:
+        if is_not_modified_error(edit_err):
+            return status
+        raise
+
+
+async def answer_status(target, text):
+    if isinstance(target, InlineStatus):
+        await target.edit(text)
+        await target.ensure_landed(text)
+        return target
+    try:
+        return await utils.answer(target, text)
+    except Exception as answer_err:
+        if is_not_modified_error(answer_err):
+            return target
+        raise
+
+
+async def remux_faststart(path):
+    out_path = path + ".fix.mp4"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", path, "-c", "copy", "-movflags", "+faststart", out_path,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=300)
+    except Exception:
+        return None
+    if proc.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+        try:
+            os.remove(out_path)
+        except Exception:
+            pass
+        return None
+    return out_path
+
+
+def format_file_size(size_bytes):
+    value = float(size_bytes or 0)
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if value < 1024 or unit == "ГБ":
+            return f"{value:.0f} {unit}" if unit == "Б" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} ГБ"
+
+
+async def answer_file_safe(target, file, caption=None, **kwargs):
+    if not isinstance(target, InlineStatus):
+        topic = utils.get_topic(target)
+        if topic:
+            kwargs.setdefault("reply_to", topic)
+
+    client = target.client
+    peer = target.peer_id
+    force_document = bool(kwargs.pop("force_document", False))
+    stages = [("исходный файл", file, force_document)]
+    if isinstance(file, str) and not force_document and file.lower().endswith((".mp4", ".mov", ".m4v", ".mkv", ".webm")):
+        stages.append(("перепаковка", None, False))
+    if not force_document:
+        stages.append(("как документ", file, True))
+
+    remuxed = None
+    last_error = None
+    response = None
+    try:
+        for stage_name, stage_file, stage_document in stages:
+            if stage_name == "перепаковка":
+                remuxed = await remux_faststart(file)
+                if not remuxed:
+                    continue
+                stage_file = remuxed
+            try:
+                response = await client.send_file(
+                    peer, stage_file, caption=caption, force_document=stage_document, **kwargs,
+                )
+                last_error = None
+                break
+            except (asyncio.CancelledError, DownloadCancelled):
+                raise
+            except Exception as send_err:
+                last_error = send_err
+                logger.warning(f"Отправка файла ({stage_name}) не удалась: {type(send_err).__name__}: {send_err}")
+    finally:
+        if remuxed:
+            try:
+                os.remove(remuxed)
+            except Exception:
+                pass
+
+    if last_error is not None or response is None:
+        raise last_error or Exception("не удалось отправить файл")
+
+    try:
+        await target.delete()
+    except Exception:
+        pass
+    return response
+
+
+async def compress_video(input_path, encoder_key, tier="medium", duration_hint=None, on_progress=None, cancel_event=None, diag=None):
     preset_args = COMPRESS_TIERS.get(tier, MEDIUM_COMPRESS_ARGS)
-    args = preset_args.get(encoder_key, preset_args["libx264"])
     output_path = os.path.splitext(input_path)[0] + "_compressed.mp4"
 
     duration_total = None
@@ -778,94 +1240,166 @@ async def compress_video(input_path, encoder_key, tier="medium", duration_hint=N
 
     use_progress = bool(on_progress and duration_total and duration_total > 0)
 
-    proc = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-y", "-i", input_path,
-        *args,
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        "-c:a", "aac", "-b:a", "192k",
-        *(["-progress", "pipe:1", "-nostats"] if use_progress else []),
-        output_path,
-        stdout=asyncio.subprocess.PIPE if use_progress else asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
+    stream_map = ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
+    attempts = [
+        (encoder_key, [], False, False),
+        ("libx264", stream_map, True, False),
+        ("libx264", stream_map, True, True),
+    ]
 
-    if use_progress:
-        last_ts = 0.0
-        out_time_seconds = 0.0
-        speed = 1.0
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
+    reason = None
+    for attempt_index, (attempt_encoder, map_args, low_memory, downscale) in enumerate(attempts, start=1):
+        args = list(preset_args.get(attempt_encoder, preset_args["libx264"]))
+        input_args = []
+        if low_memory:
+            if "-preset" in args:
+                args[args.index("-preset") + 1] = "veryfast"
+            args += ["-threads", "2", "-x264-params", "rc-lookahead=8:sync-lookahead=0:ref=1:bframes=0"]
+            input_args = ["-threads", "2"]
+        if downscale:
+            scale_filter = (
+                "scale='if(gt(min(iw,ih),720),if(gt(iw,ih),-2,720),trunc(iw/2)*2)'"
+                ":'if(gt(min(iw,ih),720),if(gt(iw,ih),720,-2),trunc(ih/2)*2)'"
+            )
+        else:
+            scale_filter = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        stderr_tail = []
+
+        async def drain_stderr(stream):
+            try:
+                while True:
+                    chunk = await stream.readline()
+                    if not chunk:
+                        break
+                    line = chunk.decode("utf-8", "ignore").strip()
+                    if line:
+                        stderr_tail.append(line)
+                        del stderr_tail[:-30]
+            except Exception:
+                pass
+
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *input_args, "-i", input_path,
+            *map_args,
+            *args,
+            "-vf", scale_filter,
+            "-c:a", "aac", "-b:a", "192k",
+            *(["-progress", "pipe:1", "-nostats"] if use_progress else []),
+            output_path,
+            stdout=asyncio.subprocess.PIPE if use_progress else asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stderr_task = asyncio.ensure_future(drain_stderr(proc.stderr))
+
+        try:
+            if use_progress:
+                last_ts = 0.0
+                out_time_seconds = 0.0
+                speed = 1.0
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            os.remove(output_path)
+                        except Exception:
+                            pass
+                        raise DownloadCancelled()
+                    try:
+                        line = await asyncio.wait_for(proc.stdout.readline(), timeout=1)
+                    except asyncio.TimeoutError:
+                        continue
+                    if not line:
+                        break
+                    try:
+                        text = line.decode("utf-8", "ignore").strip()
+                    except Exception:
+                        continue
+                    if "=" not in text:
+                        continue
+                    key, _, value = text.partition("=")
+                    if key == "out_time_ms":
+                        try:
+                            out_time_seconds = max(0, int(value)) / 1_000_000
+                        except ValueError:
+                            pass
+                    elif key == "out_time":
+                        out_time_seconds = format_seconds_to_number(value) or out_time_seconds
+                    elif key == "speed":
+                        try:
+                            speed = float(value.rstrip("x")) or speed
+                        except ValueError:
+                            pass
+                    elif key == "progress" and value == "end":
+                        break
+
+                    now = time.monotonic()
+                    if now - last_ts < 3:
+                        continue
+                    remaining = max(0, duration_total - out_time_seconds)
+                    if speed <= 0:
+                        continue
+                    eta_seconds = remaining / speed
+                    last_ts = now
+                    try:
+                        await on_progress(eta_seconds)
+                    except Exception:
+                        pass
+
+            await proc.wait()
+            try:
+                await asyncio.wait_for(stderr_task, timeout=5)
+            except Exception:
+                pass
+        except BaseException:
+            if proc.returncode is None:
                 try:
                     proc.kill()
                 except Exception:
                     pass
-                try:
-                    os.remove(output_path)
-                except Exception:
-                    pass
-                raise DownloadCancelled()
-            try:
-                line = await asyncio.wait_for(proc.stdout.readline(), timeout=1)
-            except asyncio.TimeoutError:
-                continue
-            if not line:
-                break
-            try:
-                text = line.decode("utf-8", "ignore").strip()
-            except Exception:
-                continue
-            if "=" not in text:
-                continue
-            key, _, value = text.partition("=")
-            if key == "out_time_ms":
-                try:
-                    out_time_seconds = max(0, int(value)) / 1_000_000
-                except ValueError:
-                    pass
-            elif key == "out_time":
-                out_time_seconds = format_seconds_to_number(value) or out_time_seconds
-            elif key == "speed":
-                try:
-                    speed = float(value.rstrip("x")) or speed
-                except ValueError:
-                    pass
-            elif key == "progress" and value == "end":
-                break
+            stderr_task.cancel()
+            raise
 
-            now = time.monotonic()
-            if now - last_ts < 3:
-                continue
-            remaining = max(0, duration_total - out_time_seconds)
-            if speed <= 0:
-                continue
-            eta_seconds = remaining / speed
-            last_ts = now
+        if proc.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+            tail = " | ".join(stderr_tail[-3:])[:300]
+            if proc.returncode == -9:
+                reason = "ffmpeg убит системой (код -9), скорее всего не хватило памяти"
+            else:
+                reason = f"код {proc.returncode}" + (f", {tail}" if tail else "")
+            logger.warning(
+                f"ffmpeg сжатие не удалось (попытка {attempt_index}/{len(attempts)}, {attempt_encoder}"
+                f"{', мало памяти' if low_memory else ''}{', 720p' if downscale else ''}): "
+                f"код {proc.returncode}\n" + "\n".join(stderr_tail[-15:])
+            )
             try:
-                await on_progress(eta_seconds)
+                os.remove(output_path)
             except Exception:
                 pass
+            continue
 
-    await proc.wait()
+        if not await has_video_stream(output_path):
+            reason = "в результате нет видеодорожки"
+            logger.warning(
+                f"ffmpeg сжатие не удалось (попытка {attempt_index}/{len(attempts)}, {attempt_encoder}): "
+                f"в результате нет видеодорожки"
+            )
+            try:
+                os.remove(output_path)
+            except Exception:
+                pass
+            continue
 
-    if proc.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
         try:
-            os.remove(output_path)
+            os.remove(input_path)
         except Exception:
             pass
-        return None
+        return output_path
 
-    if not await has_video_stream(output_path):
-        try:
-            os.remove(output_path)
-        except Exception:
-            pass
-        return None
-
-    try:
-        os.remove(input_path)
-    except Exception:
-        pass
-    return output_path
+    if diag is not None:
+        diag["reason"] = reason
+    return None
 
 
 async def has_video_stream(path):
@@ -881,8 +1415,82 @@ async def has_video_stream(path):
         return True
 
 
+TITLE_MAX_CHARS = 69
+STREAM_RETRY_LIMIT = 5
+
+
+def shorten_title(text, limit=TITLE_MAX_CHARS):
+    text = re.sub(r"\s+", " ", html_escaping.unescape(str(text or ""))).strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    joiners = ("\u200d", "\ufe0f", "\u200b")
+    while cut and (text[len(cut):len(cut) + 1] in joiners or cut[-1] in joiners):
+        cut = cut[:-1]
+    return cut.rstrip() + "..."
+
+
+class IncompleteMediaError(Exception):
+    def __init__(self, kind, attempts=STREAM_RETRY_LIMIT):
+        self.kind = kind
+        repeat = f"{attempts} раз подряд " if attempts > 1 else ""
+        if kind == "video":
+            message = f"Не удалось получить видео: файл {repeat}скачался без видеодорожки"
+        else:
+            message = f"Не удалось загрузить аудио: файл {repeat}скачался без звука"
+        super().__init__(message)
+
+
+async def probe_stream_kinds(path):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+            "-of", "csv=p=0", path,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await proc.communicate()
+        if proc.returncode != 0:
+            return None
+        return {line.strip().strip(",") for line in stdout.decode("utf-8", "ignore").splitlines() if line.strip()}
+    except Exception:
+        return None
+
+
+def find_missing_stream(kinds, audio_only, expect_audio):
+    if kinds is None:
+        return None
+    if audio_only:
+        return None if "audio" in kinds else "audio"
+    if "video" not in kinds:
+        return "video"
+    if expect_audio and "audio" not in kinds:
+        return "audio"
+    return None
+
+
+async def probe_video_attributes(path):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height:format=duration", "-of", "json", path,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await proc.communicate()
+        data = json.loads(stdout.decode("utf-8", "ignore"))
+        stream = (data.get("streams") or [{}])[0]
+        width = int(stream.get("width") or 0)
+        height = int(stream.get("height") or 0)
+        duration = float((data.get("format") or {}).get("duration") or 0)
+        if not width or not height:
+            return None
+        return DocumentAttributeVideo(
+            duration=int(round(duration)), w=width, h=height, supports_streaming=True,
+        )
+    except Exception:
+        return None
+
+
 async def probe_media_duration(path):
-    """ffprobe-длительность файла в секундах (для ETA сжатия, если duration неизвестна заранее)."""
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -896,7 +1504,6 @@ async def probe_media_duration(path):
 
 
 def format_seconds_to_number(hms):
-    """'HH:MM:SS.micro' -> секунды (float). Формат ffmpeg -progress out_time."""
     try:
         parts = hms.strip().split(":")
         if len(parts) != 3:
@@ -912,9 +1519,6 @@ SPEEDTEST_CACHE_TTL_SECONDS = 300
 
 
 async def measure_download_speed_mbps(window_seconds=QUALITY_SPEEDTEST_WINDOW_SECONDS):
-    """Короткий (~2.5 сек) замер входящей скорости — качаем кусок с Cloudflare, считаем Мбит/с.
-    Результат кэшируется на 5 минут: на одном и том же сервере скорость между двумя видео
-    подряд почти не меняется, а качать по 25 МБ под каждую ссылку — трата времени/трафика."""
     now = time.monotonic()
     if _speedtest_cache["mbps"] is not None and now - _speedtest_cache["ts"] < SPEEDTEST_CACHE_TTL_SECONDS:
         return _speedtest_cache["mbps"]
@@ -945,9 +1549,6 @@ PROBE_CACHE_TTL_SECONDS = 600
 
 
 async def quick_probe_duration(url, timeout_seconds=6):
-    """Лёгкий пик метаданных без скачивания — узнаём длительность видео заранее,
-    чтобы решить, нужен ли спидтест вообще и не отвалиться по лимиту потом.
-    Результат кэшируется на 10 минут — повторная загрузка той же ссылки не пингует YouTube снова."""
     now = time.monotonic()
     cached = _probe_cache.get(url)
     if cached is not None and now - cached[0] < PROBE_CACHE_TTL_SECONDS:
@@ -970,9 +1571,6 @@ async def quick_probe_duration(url, timeout_seconds=6):
 
 
 async def probe_playlist_entries(url, cookies_text=None, proxy=None, max_entries=50, timeout_seconds=30):
-    """Плоский список роликов внутри плейлиста (YouTube) — flat-экстракт без скачивания
-    каждого элемента. Возвращает [{url, title}, ...], None — если это не плейлист/ничего
-    не удалось достать, или список из 1 элемента — тогда вызывающий идёт обычным путём."""
     cookiefile = None
     if cookies_text and cookies_text.strip():
         cookiefile = os.path.join(tempfile.gettempdir(), f"pl_cookies_{uuid.uuid4().hex}.txt")
@@ -1022,9 +1620,6 @@ async def probe_playlist_entries(url, cookies_text=None, proxy=None, max_entries
 
 
 async def probe_title_channel(url, cookies_text=None, timeout_seconds=8):
-    """Лёгкий пик title/channel без скачивания — иногда метаданные доступны, даже когда
-    сама медиа-загрузка упирается в куки. Пригождается для фолбека через @SaveAsBot,
-    чтобы оформить итог как обычно (название, канал), а не голым файлом."""
     cookiefile = None
 
     def _extract():
@@ -1056,9 +1651,6 @@ async def probe_title_channel(url, cookies_text=None, timeout_seconds=8):
 
 
 async def fetch_og_preview(url, timeout_seconds=8):
-    """Если метаданные вообще никак не достать (ссылка "не бьётся" совсем даже для пика) —
-    последний резерв: тянем og:title/og:description прямо со страницы, как это делает
-    предпросмотр ссылок в Telegram."""
     try:
         timeout = aiohttp.ClientTimeout(total=timeout_seconds)
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
@@ -1088,21 +1680,6 @@ async def fetch_og_preview(url, timeout_seconds=8):
 
 
 async def decide_quality_mode(is_short, duration, auto_quality_enabled, is_discord, audio_only):
-    """Решает, в каком режиме качать видео: standard / best / capped_2k.
-    Принимает уже вычисленные is_short/duration снаружи — чтобы не пинговать yt-dlp дважды
-    (длительность и так нужна отдельно для выбора пресета сжатия, light/medium).
-
-    Правила:
-    - Выключено в конфиге, Discord-ссылка или качаем только аудио → всегда standard.
-    - Shorts — всегда standard, старым способом, без сжатия. На практике их "улучшенное"
-      2K-качество почему-то выходило хуже обычного (похоже на заниженный битрейт у формата
-      без потолка на коротких вертикальных роликах) — не разбираясь глубже, проще откатить.
-    - Ролик до 5 минут (но не Shorts) → best, спидтест не нужен (мелочь, скорость не важна).
-    - Длительность не удалось узнать → standard (перестраховка, вдруг это многочасовое видео).
-    - 200+ Мбит/с стабильно и ролик до 3 часов → capped_2k (2K, при отсутствии — 1080p).
-    - 80+ Мбит/с стабильно и ролик до 1 часа → best (без потолка разрешения).
-    - Иначе → standard.
-    """
     if not auto_quality_enabled or is_discord or audio_only or is_short:
         return "standard"
 
@@ -1128,6 +1705,8 @@ VOT_BRIDGE_SCRIPT = """function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const REQUEST_LANGS = ["ru", "en", "zh", "ko", "ar", "fr", "it", "es", "de", "ja"];
+
 async function loadVOTClient() {
   if (typeof globalThis.File === "undefined") {
     const bufferModule = await import("node:buffer");
@@ -1139,20 +1718,55 @@ async function loadVOTClient() {
   return { VOTClient: mod.default, videoDataUtil: mod.videoData };
 }
 
-async function translateVideoUrl(videoUrl, responseLang, maxWaitSeconds) {
-  const { VOTClient, videoDataUtil } = await loadVOTClient();
-  const data = await videoDataUtil.getVideoData(videoUrl);
-  const client = new VOTClient();
+function errText(err) {
+  return String((err && err.message) || err);
+}
 
-  const deadline = Date.now() + maxWaitSeconds * 1000;
-  let result = await client.translateVideo({
-    videoData: data,
-    requestLang: "auto",
-    responseLang,
-  });
+function isFailedTranslation(err) {
+  return /couldn't translate/i.test(errText(err));
+}
+
+function isTransient(err) {
+  return /failed to request|fetch failed|network|timeout|ECONN|ETIMEDOUT|socket/i.test(errText(err));
+}
+
+function buildAttempts(hintLang) {
+  const attempts = [
+    { name: "auto", lang: "auto", extra: {} },
+    { name: "auto+bypass", lang: "auto", extra: { bypassCache: true } },
+  ];
+  const langs = [];
+  if (hintLang && REQUEST_LANGS.includes(hintLang)) {
+    langs.push(hintLang);
+  }
+  for (const lang of ["en", "ru"]) {
+    if (!langs.includes(lang)) {
+      langs.push(lang);
+    }
+  }
+  for (const lang of langs) {
+    attempts.push({ name: lang, lang, extra: { forceSourceLang: true, bypassCache: true } });
+  }
+  return attempts;
+}
+
+function reportProgress(result) {
   if (typeof result.remainingTime === "number") {
     console.log(JSON.stringify({ progress: true, remainingTime: result.remainingTime }));
   }
+}
+
+async function runAttempt(client, data, responseLang, attempt, deadline) {
+  const request = () =>
+    client.translateVideo({
+      videoData: data,
+      requestLang: attempt.lang,
+      responseLang,
+      extraOpts: attempt.extra,
+    });
+
+  let result = await request();
+  reportProgress(result);
 
   while (!result.translated || result.remainingTime >= 1) {
     if (Date.now() > deadline) {
@@ -1160,25 +1774,53 @@ async function translateVideoUrl(videoUrl, responseLang, maxWaitSeconds) {
     }
     const waitMs = Math.min(Math.max(result.remainingTime, 1), 15) * 1000;
     await sleep(waitMs);
-    result = await client.translateVideo({
-      videoData: data,
-      requestLang: "auto",
-      responseLang,
-    });
-    if (typeof result.remainingTime === "number") {
-      console.log(JSON.stringify({ progress: true, remainingTime: result.remainingTime }));
+    result = await request();
+    reportProgress(result);
+  }
+  return result;
+}
+
+async function translateVideoUrl(videoUrl, responseLang, maxWaitSeconds, hintLang) {
+  const { VOTClient, videoDataUtil } = await loadVOTClient();
+  const data = await videoDataUtil.getVideoData(videoUrl);
+  const client = new VOTClient();
+  const deadline = Date.now() + maxWaitSeconds * 1000;
+  const attempts = buildAttempts(hintLang);
+  const tried = [];
+
+  for (const attempt of attempts) {
+    let transientLeft = 2;
+    while (true) {
+      try {
+        const result = await runAttempt(client, data, responseLang, attempt, deadline);
+        return {
+          url: result.url,
+          translationId: result.translationId,
+          title: data.title || null,
+          attempt: attempt.name,
+        };
+      } catch (err) {
+        console.error(`[attempt ${attempt.name}] ${errText(err)}`);
+        if (isTransient(err) && transientLeft > 0 && Date.now() < deadline) {
+          transientLeft -= 1;
+          await sleep(3000);
+          continue;
+        }
+        if (!isFailedTranslation(err) || Date.now() >= deadline) {
+          throw err;
+        }
+        tried.push(attempt.name);
+        break;
+      }
     }
+    await sleep(2500);
   }
 
-  return {
-    url: result.url,
-    translationId: result.translationId,
-    title: data.title || null,
-  };
+  throw new Error(`Yandex couldn't translate video (tried: ${tried.join(", ")})`);
 }
 
 async function main() {
-  const [, , videoUrl, responseLang = "ru", maxWaitSeconds = "480"] = process.argv;
+  const [, , videoUrl, responseLang = "ru", maxWaitSeconds = "480", hintLang = ""] = process.argv;
 
   if (!videoUrl) {
     console.log(JSON.stringify({ ok: false, error: "no_url" }));
@@ -1186,10 +1828,10 @@ async function main() {
   }
 
   try {
-    const translation = await translateVideoUrl(videoUrl, responseLang, Number(maxWaitSeconds));
+    const translation = await translateVideoUrl(videoUrl, responseLang, Number(maxWaitSeconds), hintLang);
     console.log(JSON.stringify({ ok: true, ...translation }));
   } catch (err) {
-    console.log(JSON.stringify({ ok: false, error: String((err && err.message) || err) }));
+    console.log(JSON.stringify({ ok: false, error: errText(err) }));
     process.exit(1);
   }
 }
@@ -1216,10 +1858,35 @@ def get_vot_bridge_dir():
     return os.path.join(utils.get_base_dir(), "vot_bridge")
 
 
+async def _get_installed_vot_version(node_pkg_path):
+    pkg_json_path = os.path.join(node_pkg_path, "package.json")
+    try:
+        async with aiofiles.open(pkg_json_path, "r", encoding="utf-8") as f:
+            data = json.loads(await f.read())
+        return data.get("version")
+    except Exception:
+        return None
+
+
+async def _get_latest_vot_version():
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "npm", "view", "@vot.js/node", "version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await proc.communicate()
+        if proc.returncode != 0:
+            return None
+        return stdout.decode().strip() or None
+    except Exception:
+        return None
+
+
 async def ensure_vot_bridge_ready():
     bridge_dir = get_vot_bridge_dir()
     script_path = os.path.join(bridge_dir, "vot_bridge.mjs")
-    node_modules_path = os.path.join(bridge_dir, "node_modules", "@vot.js")
+    node_pkg_path = os.path.join(bridge_dir, "node_modules", "@vot.js", "node")
 
     os.makedirs(bridge_dir, exist_ok=True)
 
@@ -1227,27 +1894,34 @@ async def ensure_vot_bridge_ready():
         await f.write(VOT_BRIDGE_SCRIPT)
 
     if not shutil.which("node") or not shutil.which("npm"):
-        raise Exception("Node.js/npm не найдены на сервере — озвучка требует их установки отдельно")
+        raise Exception("Node.js/npm не найдены на сервере - озвучка требует их установки отдельно")
 
     await ensure_node_version_ok()
 
-    if not os.path.isdir(node_modules_path):
+    installed_version = await _get_installed_vot_version(node_pkg_path)
+    latest_version = await _get_latest_vot_version()
+    needs_install = not installed_version or (latest_version and installed_version != latest_version)
+
+    if needs_install:
         proc = await asyncio.create_subprocess_exec(
-            "npm", "install", "@vot.js/node", "--no-audit", "--no-fund",
+            "npm", "install", "@vot.js/node@latest", "--no-audit", "--no-fund",
             cwd=bridge_dir,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
         _, stderr = await proc.communicate()
         if proc.returncode != 0:
-            raise Exception(f"npm install @vot.js/node не удался: {stderr.decode()[:300]}")
+            if not installed_version:
+                raise Exception(f"npm install @vot.js/node не удался: {stderr.decode()[:300]}")
+            logger.warning(
+                f"Обновление @vot.js/node до {latest_version} не удалось, "
+                f"использую уже установленную версию {installed_version}: {stderr.decode()[:300]}"
+            )
 
     return script_path
 
 
 class NodeVersionError(Exception):
-    """Отдельный тип ошибки для проблем с версией Node.js — несёт готовый HTML с инструкцией
-    по .terminal, чтобы вызывающий код показал её отдельным, не исчезающим сообщением."""
     def __init__(self, html_message):
         self.html_message = html_message
         super().__init__(html_message)
@@ -1283,7 +1957,7 @@ async def ensure_node_version_ok(minimum=20):
 
         if not has_n:
             raise NodeVersionError(
-                f"{EMOJI_WARN} <b>Перевод не удался: нужна более новая версия Node.js ({minimum}+).</b>\n\n"
+                f"{EMOJI_WARN} <b>Перевод не удался: требуется более новая версия Node.js ({minimum}+).</b>\n\n"
                 f"Введите по очереди:\n<code>.terminal npm i -g n</code>\n<code>.terminal n latest</code>"
             )
 
@@ -1299,16 +1973,16 @@ async def ensure_node_version_ok(minimum=20):
 
     if new_major is None or new_major < minimum:
         raise NodeVersionError(
-            f"{EMOJI_WARN} <b>Перевод не удался: нужна более новая версия Node.js ({minimum}+).</b>\n\n"
+            f"{EMOJI_WARN} <b>Перевод не удался: требуется более новая версия Node.js ({minimum}+).</b>\n\n"
             f"Введите:\n<code>.terminal n latest</code>"
         )
 
 
-async def get_translated_audio(video_url, response_lang="ru", max_wait_seconds=480, on_progress=None):
+async def get_translated_audio(video_url, response_lang="ru", max_wait_seconds=480, on_progress=None, hint_lang=""):
     script_path = await ensure_vot_bridge_ready()
 
     proc = await asyncio.create_subprocess_exec(
-        "node", script_path, video_url, response_lang, str(max_wait_seconds),
+        "node", script_path, video_url, response_lang, str(max_wait_seconds), hint_lang or "",
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -1343,6 +2017,9 @@ async def get_translated_audio(video_url, response_lang="ru", max_wait_seconds=4
     stderr = await proc.stderr.read()
     await proc.wait()
 
+    if stderr:
+        logger.info(f"VOT bridge: {stderr.decode('utf-8', 'ignore').strip()[:800]}")
+
     if result is None:
         try:
             result = json.loads(last_line)
@@ -1356,9 +2033,6 @@ async def get_translated_audio(video_url, response_lang="ru", max_wait_seconds=4
 
 
 async def extract_audio_from_video(video_path, output_dir):
-    """Вырезает звуковую дорожку из локального видеофайла в mp3. Для случая "реплай на
-    видео в чате (без ссылки) + -a" — там качать через yt-dlp нечего, звук вырезаем из
-    самого видеофайла, который уже есть в Telegram."""
     output_path = os.path.join(output_dir, f"{uuid.uuid4()}.mp3")
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-y", "-i", video_path, "-vn", "-c:a", "libmp3lame", "-q:a", "2",
@@ -1536,11 +2210,6 @@ async def download_tiktok_slideshow(url, output_dir):
 
 
 async def download_instagram_carousel(url, output_dir, cookies_text=None, proxy=None):
-    """Instagram-карусель (несколько фото/видео в одном посте) — yt-dlp отдаёт её как playlist
-    с несколькими entries. Обычный noplaylist=True, что используется для одиночных постов,
-    тут не подходит — он либо хватает только первый элемент, либо (судя по багрепорту) роняет
-    всё с ошибкой про куки. Возвращает список путей к файлам, или None если пост не карусель
-    (обычный одиночный пост/reel — пусть идёт по старому, обычному пути)."""
     cookiefile = None
     if cookies_text and cookies_text.strip():
         cookiefile = os.path.join(output_dir, f"ig_cookies_{uuid.uuid4().hex}.txt")
@@ -1637,8 +2306,6 @@ def extract_yandex_playlist_uuid(url):
 
 
 def parse_netscape_cookies(cookies_text, domain_filter=None):
-    """Парсит cookies.txt в Netscape-формате (тот же, что и youtube_cookies) и отдаёт
-    {name: value}, отфильтрованный по вхождению domain_filter в поле домена."""
     cookies = {}
     if not cookies_text:
         return cookies
@@ -1701,13 +2368,6 @@ def _find_mp4_box(data, start, end, target):
 
 
 def demux_flac_from_mp4(data):
-    """Яндекс.Музыка отдаёт lossless-поток завёрнутым в MP4-контейнер (codec 'flac-mp4') — тот
-    же формат, что и расширение получает и распаковывает у себя в браузере (см. функцию me()
-    в его content.js). Достаём raw FLAC: находим 'mdat' (сырые сэмплы) и 'dfLa' box внутри
-    'stsd' (там лежат оригинальные FLAC metadata-блоки, включая STREAMINFO), склеиваем.
-    Упрощение относительно расширения: сэмплы берём из mdat одним куском по смещению/размеру
-    (без разбора stsz/stsc/stco) — для одиночного аудиотрека (один run, не фрагментированный
-    moof/mfra) сэмплы и так лежат в mdat подряд, этого достаточно."""
     n = len(data)
     mdat = _find_mp4_box(data, 0, n, "mdat")
     if not mdat:
@@ -1774,13 +2434,6 @@ def demux_flac_from_mp4(data):
 
 
 async def download_yandex_music_track(url, output_dir, cookies_text=None, prefer_flac=False):
-    """Скачивание трека Яндекс.Музыки через их же неофициальный web-API — теми же запросами
-    (get-file-info с HMAC-подписью), что использует расширение Yandex Music Downloader.
-    yt-dlp с Я.Музыкой почти не справляется: без залогиненного аккаунта отдаёт максимум
-    превью на 30-60 секунд. Нужны куки залогиненного аккаунта music.yandex.* — берутся из
-    той же настройки youtube_cookies (это просто общий cookies.txt, туда можно добавить куки
-    с любых доменов, не только YouTube). prefer_flac=True — пробуем lossless (MP4-обёрнутый
-    FLAC, распаковываем сами), если недоступно — тихий фолбек на mp3 320."""
     track_id = extract_yandex_track_id(url)
     if not track_id:
         raise ValueError("Не удалось определить ID трека из ссылки Яндекс.Музыки")
@@ -1790,7 +2443,7 @@ async def download_yandex_music_track(url, output_dir, cookies_text=None, prefer
         raw_len = len(cookies_text) if cookies_text else 0
         raw_has_word = "yandex" in (cookies_text or "").lower()
         raise ValueError(
-            "Нужны куки залогиненного аккаунта music.yandex.ru — добавьте их в youtube_cookies "
+            "Нужны куки залогиненного аккаунта music.yandex.ru - добавьте их в youtube_cookies "
             "(команда .cfg YouTube-DLD youtube_cookies). "
             f"[диагностика: конфиг прочитан, длина {raw_len} симв., слово 'yandex' в тексте: "
             f"{'есть' if raw_has_word else 'НЕТ'}, распознано строк кук: 0]"
@@ -1857,12 +2510,12 @@ async def download_yandex_music_track(url, output_dir, cookies_text=None, prefer
             )
             async with session.get(file_info_url, headers=api_headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
-                    raise ValueError(f"Яндекс.Музыка API вернула {resp.status} — куки протухли или трек недоступен")
+                    raise ValueError(f"Яндекс.Музыка API: код {resp.status} - куки протухли или трек недоступен")
                 info_json = await resp.json(content_type=None)
             download_info = (info_json or {}).get("downloadInfo") or {}
             stream_url = download_info.get("url")
             if not stream_url:
-                raise ValueError("Яндекс.Музыка не отдала ссылку на поток — куки протухли или трек недоступен без подписки")
+                raise ValueError("Не получилось получить ссылку на поток от Яндекс.Музыки - куки протухли или трек недоступен без подписки")
             return urllib.parse.unquote(stream_url)
 
         used_flac = False
@@ -1947,7 +2600,7 @@ async def _yandex_cookie_header(cookies_text):
     yandex_cookies = parse_netscape_cookies(cookies_text, domain_filter="yandex")
     if not yandex_cookies:
         raise ValueError(
-            "Нужны куки залогиненного аккаунта music.yandex.ru — добавьте их в youtube_cookies"
+            "Нужны куки залогиненного аккаунта music.yandex.ru - добавьте их в youtube_cookies"
         )
     return yandex_cookies, "; ".join(f"{k}={v}" for k, v in yandex_cookies.items())
 
@@ -2174,7 +2827,6 @@ async def fetch_yandex_playlist_by_uuid(playlist_uuid, cookies_text=None):
 
 
 async def _yandex_stamp_cover(path, cover_bytes):
-    """Вшивает обложку в mp3/flac. Сначала ffmpeg (как в Telegram/проводнике), иначе mutagen."""
     if not path or not cover_bytes or not os.path.isfile(path):
         return
     cover_path = path + ".cover.jpg"
@@ -2244,15 +2896,6 @@ async def _yandex_stamp_cover(path, cover_bytes):
 
 
 async def _send_audio_album(client, entity, items, reply_to_id=None, silent=True):
-    """Настоящий Telegram-альбом (messages.sendMultiMedia) с превью и атрибутами НА КАЖДОМ
-    файле — одним чанком (до 10 штук). utils.answer_file/send_file с файлом-списком уходит в
-    herokutl _send_album, а та не прокидывает thumb/attributes ни в один файл пачки, кроме
-    случая одиночной отправки — поэтому в обычном пачечном send'е обложка и не показывалась
-    нигде, кроме последнего трека, отправленного отдельным вызовом. Тут каждый файл проходит
-    через client._file_to_media(..., attributes=, thumb=) индивидуально (ровно то же самое,
-    что делает официальный клиент при перетаскивании нескольких файлов), и только потом всё
-    собирается в один messages.sendMultiMedia. items: [{"path", "attributes", "thumb",
-    "caption"}, ...] (caption обычно только у последнего)."""
     input_entity = await client.get_input_entity(entity)
     media_list = []
     for item in items:
@@ -2295,6 +2938,712 @@ async def download_yandex_track_by_id(track_id, output_dir, cookies_text=None, p
     )
 
 
+SPOTIFY_REF_RE = re.compile(
+    r"open\.spotify\.com/(?:intl-[a-z]{2}(?:-[a-z]{2})?/)?(track|album|playlist)/([A-Za-z0-9]{22})",
+    re.IGNORECASE,
+)
+SPOTIFY_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/126.0.0.0 Safari/537.36"
+)
+SPOTIFY_BAD_VARIANT_WORDS = (
+    "live", "remix", "cover", "karaoke", "instrumental", "sped up", "speed up", "slowed",
+    "nightcore", "reverb", "8d", "acoustic", "mashup", "bass boosted", "reaction", "tutorial",
+)
+SPOTIFY_MAX_TRACKS = 100
+
+
+def extract_spotify_ref(url):
+    match = SPOTIFY_REF_RE.search(url or "")
+    if not match:
+        return None
+    return match.group(1).lower(), match.group(2)
+
+
+def _spotify_clean(text):
+    return re.sub(r"\s+", " ", (text or "").replace("\xa0", " ")).strip()
+
+
+def _spotify_duration_seconds(raw):
+    if isinstance(raw, dict):
+        raw = raw.get("totalMilliseconds") or raw.get("milliseconds") or raw.get("ms")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0
+    if value <= 0:
+        return 0
+    return int(round(value / 1000.0)) if value > 1000 else int(value)
+
+
+def _spotify_pick_image(entity):
+    candidates = []
+    visual = entity.get("visualIdentity") or {}
+    for image in (visual.get("image") or []):
+        if isinstance(image, dict) and image.get("url"):
+            candidates.append((image.get("maxWidth") or image.get("width") or 0, image["url"]))
+    cover = entity.get("coverArt") or {}
+    for image in (cover.get("sources") or []):
+        if isinstance(image, dict) and image.get("url"):
+            candidates.append((image.get("width") or image.get("maxWidth") or 0, image["url"]))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0] or 0, reverse=True)
+    for _width, url in candidates:
+        return url
+    return None
+
+
+def _spotify_find_entity(node):
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            if "trackList" in current or ("artists" in current and ("name" in current or "title" in current)):
+                return current
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return None
+
+
+def _spotify_find_key(node, key):
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            if key in current:
+                return current[key]
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return None
+
+
+def parse_spotify_embed(page_html, kind, sid):
+    match = re.search(
+        r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', page_html or "", re.DOTALL,
+    )
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(1))
+    except Exception:
+        return None
+    entity = _spotify_find_entity(data)
+    if not isinstance(entity, dict):
+        return None
+
+    title = _spotify_clean(entity.get("name") or entity.get("title"))
+    cover_url = _spotify_pick_image(entity)
+    tracks = []
+
+    track_list = entity.get("trackList")
+    if isinstance(track_list, list) and kind != "track":
+        for item in track_list:
+            if not isinstance(item, dict):
+                continue
+            uri = str(item.get("uri") or "")
+            track_id = uri.rsplit(":", 1)[-1] if uri.startswith("spotify:track:") else None
+            track_title = _spotify_clean(item.get("title") or item.get("name"))
+            if not track_id or not track_title:
+                continue
+            preview = None
+            audio_preview = item.get("audioPreview")
+            if isinstance(audio_preview, dict):
+                preview = audio_preview.get("url")
+            tracks.append({
+                "id": track_id,
+                "title": track_title,
+                "artist": _spotify_clean(item.get("subtitle")),
+                "duration": _spotify_duration_seconds(item.get("duration")),
+                "cover_url": cover_url,
+                "album": title if kind == "album" else None,
+                "preview": preview,
+            })
+        subtitle = _spotify_clean(entity.get("subtitle"))
+        return {"title": title, "artists": subtitle, "tracks": tracks, "cover_url": cover_url}
+
+    artists_raw = entity.get("artists")
+    artist_names = []
+    if isinstance(artists_raw, list):
+        for artist in artists_raw:
+            if isinstance(artist, dict) and artist.get("name"):
+                artist_names.append(_spotify_clean(artist["name"]))
+    artist = ", ".join(artist_names) or _spotify_clean(entity.get("subtitle"))
+    preview = None
+    audio_preview = _spotify_find_key(entity, "audioPreview")
+    if isinstance(audio_preview, dict):
+        preview = audio_preview.get("url")
+    if title:
+        tracks.append({
+            "id": sid,
+            "title": title,
+            "artist": artist,
+            "duration": _spotify_duration_seconds(entity.get("duration")),
+            "cover_url": cover_url,
+            "album": None,
+            "preview": preview,
+        })
+    return {"title": title, "artists": artist, "tracks": tracks, "cover_url": cover_url}
+
+
+def parse_spotify_meta_tags(page_html):
+    def meta(prop):
+        found = re.search(
+            r'<meta[^>]+(?:property|name)="%s"[^>]+content="([^"]*)"' % re.escape(prop),
+            page_html or "", re.IGNORECASE,
+        )
+        if not found:
+            found = re.search(
+                r'<meta[^>]+content="([^"]*)"[^>]+(?:property|name)="%s"' % re.escape(prop),
+                page_html or "", re.IGNORECASE,
+            )
+        return html_escaping.unescape(found.group(1)) if found else ""
+
+    title = _spotify_clean(meta("og:title"))
+    description = _spotify_clean(meta("og:description"))
+    parts = [part.strip() for part in description.split("·") if part.strip()]
+    cleaned = []
+    for part in parts:
+        low = part.lower()
+        if re.fullmatch(r"(19|20)\d{2}", part) or low in ("song", "track", "песня", "трек", "single", "сингл"):
+            continue
+        cleaned.append(part)
+    artist = ""
+    if cleaned:
+        artist = cleaned[0]
+        if title and artist.lower() == title.lower() and len(cleaned) > 1:
+            artist = cleaned[1]
+    return {
+        "title": title,
+        "artist": artist,
+        "cover_url": meta("og:image") or None,
+        "preview": meta("og:audio") or None,
+    }
+
+
+async def _spotify_get_text(session, url, timeout=20):
+    async with session.get(
+        url,
+        headers={"User-Agent": SPOTIFY_BROWSER_UA, "Accept-Language": "en-US,en;q=0.8"},
+        timeout=aiohttp.ClientTimeout(total=timeout),
+    ) as resp:
+        if resp.status != 200:
+            raise ValueError(f"HTTP {resp.status}")
+        return await resp.text()
+
+
+async def fetch_spotify_collection(kind, sid, proxy=None):
+    last_error = None
+    async with aiohttp.ClientSession() as session:
+        parsed = None
+        try:
+            page = await _spotify_get_text(session, f"https://open.spotify.com/embed/{kind}/{sid}")
+            parsed = parse_spotify_embed(page, kind, sid)
+        except Exception as embed_err:
+            last_error = embed_err
+            logger.warning(f"Spotify embed failed for {kind}/{sid}: {embed_err}")
+
+        if (not parsed or not parsed["tracks"]) and kind == "track":
+            try:
+                page = await _spotify_get_text(session, f"https://open.spotify.com/track/{sid}")
+                meta = parse_spotify_meta_tags(page)
+                if meta["title"]:
+                    parsed = {
+                        "title": meta["title"], "artists": meta["artist"], "cover_url": meta["cover_url"],
+                        "tracks": [{
+                            "id": sid, "title": meta["title"], "artist": meta["artist"], "duration": 0,
+                            "cover_url": meta["cover_url"], "album": None, "preview": meta["preview"],
+                        }],
+                    }
+            except Exception as page_err:
+                last_error = page_err
+                logger.warning(f"Spotify page meta failed for track/{sid}: {page_err}")
+
+        if (not parsed or not parsed["tracks"]) and kind == "track":
+            try:
+                async with session.get(
+                    "https://open.spotify.com/oembed",
+                    params={"url": f"https://open.spotify.com/track/{sid}"},
+                    headers={"User-Agent": SPOTIFY_BROWSER_UA},
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    if resp.status == 200:
+                        oembed = await resp.json(content_type=None)
+                        oembed_title = _spotify_clean(oembed.get("title"))
+                        if oembed_title:
+                            parsed = {
+                                "title": oembed_title, "artists": "", "cover_url": oembed.get("thumbnail_url"),
+                                "tracks": [{
+                                    "id": sid, "title": oembed_title, "artist": "", "duration": 0,
+                                    "cover_url": oembed.get("thumbnail_url"), "album": None, "preview": None,
+                                }],
+                            }
+            except Exception as oembed_err:
+                last_error = oembed_err
+
+        if not parsed or not parsed["tracks"]:
+            raise ValueError(
+                "Не удалось получить данные из Spotify"
+                + (f" ({last_error})" if last_error else "")
+            )
+
+        parsed["tracks"] = parsed["tracks"][:SPOTIFY_MAX_TRACKS]
+        cover_bytes = None
+        if parsed.get("cover_url"):
+            try:
+                async with session.get(
+                    parsed["cover_url"], timeout=aiohttp.ClientTimeout(total=15),
+                ) as cover_resp:
+                    if cover_resp.status == 200:
+                        cover_bytes = await cover_resp.read()
+            except Exception:
+                cover_bytes = None
+        parsed["cover_bytes"] = cover_bytes
+        return parsed
+
+
+def _spotify_norm(text):
+    text = (text or "").lower()
+    text = re.sub(r"\(feat[^)]*\)|\[feat[^\]]*\]|\bfeat\.?\s.*$|\bft\.?\s.*$", " ", text)
+    text = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _spotify_tokens(text):
+    return {t for t in _spotify_norm(text).split() if len(t) > 1 or t.isdigit()}
+
+
+def score_search_candidate(entry, want_title, want_artist, want_duration):
+    cand_title = entry.get("title") or ""
+    cand_channel = entry.get("channel") or entry.get("uploader") or ""
+    cand_duration = entry.get("duration") or 0
+
+    want_tokens = _spotify_tokens(want_title)
+    if not want_tokens:
+        return None
+    haystack = _spotify_tokens(cand_title) | _spotify_tokens(cand_channel)
+    title_overlap = len(want_tokens & _spotify_tokens(cand_title)) / len(want_tokens)
+    if title_overlap < 0.6:
+        return None
+
+    score = title_overlap * 50.0
+
+    artist_tokens = _spotify_tokens(want_artist.split(",")[0]) if want_artist else set()
+    if artist_tokens:
+        artist_hit = len(artist_tokens & haystack) / len(artist_tokens)
+        score += artist_hit * 25.0
+        if artist_hit == 0:
+            score -= 15.0
+
+    if want_duration and cand_duration:
+        diff = abs(cand_duration - want_duration)
+        if diff > max(10, want_duration * 0.08):
+            return None
+        score += max(0.0, 20.0 - diff * 2.0)
+    elif want_duration and not cand_duration:
+        score -= 10.0
+
+    low_title = _spotify_norm(cand_title)
+    low_wanted = _spotify_norm(want_title)
+    for word in SPOTIFY_BAD_VARIANT_WORDS:
+        if word in low_title and word not in low_wanted:
+            score -= 30.0
+
+    if cand_channel.lower().endswith("- topic"):
+        score += 12.0
+    if "official audio" in low_title or "provided to youtube" in low_title:
+        score += 4.0
+    return score
+
+
+def pick_search_candidate(entries, want_title, want_artist, want_duration):
+    best = None
+    best_score = None
+    for entry in entries or []:
+        if not entry or not (entry.get("url") or entry.get("webpage_url") or entry.get("id")):
+            continue
+        score = score_search_candidate(entry, want_title, want_artist, want_duration)
+        if score is None:
+            continue
+        if best_score is None or score > best_score:
+            best, best_score = entry, score
+    return best
+
+
+def _search_flat_sync(query_url, proxy, limit):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+        "playlistend": limit,
+        "socket_timeout": 20,
+        "extractor_retries": 2,
+    }
+    if proxy:
+        opts["proxy"] = proxy
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(query_url, download=False)
+    entries = (info or {}).get("entries") or []
+    return [entry for entry in entries if entry]
+
+
+def _entry_url(entry):
+    url = entry.get("webpage_url") or entry.get("url") or ""
+    if url.startswith("http"):
+        return url
+    entry_id = entry.get("id")
+    extractor = (entry.get("ie_key") or entry.get("extractor_key") or "").lower()
+    if entry_id and "youtube" in extractor:
+        return f"https://www.youtube.com/watch?v={entry_id}"
+    return url or None
+
+
+def _stamp_mp3_tags_sync(path, title, artist, album):
+    try:
+        try:
+            tags = ID3(path)
+        except ID3NoHeaderError:
+            tags = ID3()
+        tags.delall("TIT2")
+        tags.delall("TPE1")
+        tags.add(TIT2(encoding=3, text=title))
+        if artist:
+            tags.add(TPE1(encoding=3, text=artist))
+        if album:
+            tags.delall("TALB")
+            tags.add(TALB(encoding=3, text=album))
+        tags.save(path, v2_version=3)
+    except Exception as tag_err:
+        logger.warning(f"Spotify fallback: tag stamp failed: {tag_err}")
+
+
+def _audio_length_seconds(path):
+    try:
+        audio = MutagenFile(path)
+        if audio is not None and audio.info is not None:
+            return int(audio.info.length or 0)
+    except Exception:
+        pass
+    return 0
+
+
+async def download_spotify_preview(track, output_dir, proxy=None):
+    url = track.get("preview")
+    if not url:
+        return None
+    path = os.path.join(output_dir, f"{uuid.uuid4()}.mp3")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                url, headers={"User-Agent": SPOTIFY_BROWSER_UA}, proxy=proxy,
+                timeout=aiohttp.ClientTimeout(total=40),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                async with aiofiles.open(path, "wb") as f:
+                    async for chunk in resp.content.iter_chunked(65536):
+                        await f.write(chunk)
+        if os.path.getsize(path) < 2048:
+            os.remove(path)
+            return None
+        return path
+    except Exception:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        return None
+
+
+async def _spotify_via_yandex(track, output_dir, cookies_text, prefer_flac):
+    if not parse_netscape_cookies(cookies_text, domain_filter="yandex"):
+        raise ValueError("нет кук Яндекса")
+    yandex_cookies, cookie_header = await _yandex_cookie_header(cookies_text)
+    query = f"{track['artist'].split(',')[0]} {track['title']}".strip()
+    headers = {
+        "x-yandex-music-client": "YandexMusicWebNext/1.0.0",
+        "x-yandex-music-without-invocation-info": "1",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": "https://music.yandex.ru/",
+        "Cookie": cookie_header,
+    }
+    async with aiohttp.ClientSession() as session:
+        async with session.get(
+            "https://api.music.yandex.ru/search",
+            params={"text": query, "type": "track", "page": "0", "nocorrect": "false"},
+            headers=headers, timeout=aiohttp.ClientTimeout(total=15),
+        ) as resp:
+            if resp.status != 200:
+                raise ValueError(f"поиск Яндекса: HTTP {resp.status}")
+            data = await resp.json(content_type=None)
+    results = (((data or {}).get("result") or {}).get("tracks") or {}).get("results") or []
+    entries = []
+    for item in results[:10]:
+        artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []) if a.get("name"))
+        entries.append({
+            "id": str(item.get("id")),
+            "title": item.get("title") or "",
+            "channel": artists,
+            "duration": int((item.get("durationMs") or 0) / 1000),
+            "url": str(item.get("id")),
+        })
+    best = pick_search_candidate(entries, track["title"], track["artist"], track["duration"])
+    if not best:
+        raise ValueError("подходящего трека в Яндекс.Музыке нет")
+    (path, ym_title, ym_artist, ym_album, ym_duration, ym_cover, _debug) = await download_yandex_track_by_id(
+        best["id"], output_dir, cookies_text=cookies_text, prefer_flac=prefer_flac,
+    )
+    return path, ym_duration or 0
+
+
+SPOTIFY_SERVICE_BASES = {
+    "spotmate": "https://spotmate.online",
+    "spotydown": "https://spotydown.com",
+    "fabdl": "https://api.fabdl.com",
+}
+SPOTIFY_SERVICE_TIMEOUT = 45
+SPOTIFY_SERVICE_MIN_BYTES = 150 * 1024
+
+
+def _service_headers(base, extra=None):
+    headers = {
+        "User-Agent": SPOTIFY_BROWSER_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.8",
+        "Origin": base,
+        "Referer": base + "/",
+    }
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+async def _service_json(session, method, url, **kwargs):
+    kwargs.setdefault("timeout", aiohttp.ClientTimeout(total=SPOTIFY_SERVICE_TIMEOUT))
+    async with session.request(method, url, **kwargs) as resp:
+        if resp.status >= 400:
+            raise ValueError(f"HTTP {resp.status}")
+        return await resp.json(content_type=None)
+
+
+async def _spotify_link_spotmate(track, proxy):
+    base = SPOTIFY_SERVICE_BASES["spotmate"]
+    track_url = f"https://open.spotify.com/track/{track['id']}"
+    jar = aiohttp.CookieJar(unsafe=True)
+    async with aiohttp.ClientSession(cookie_jar=jar) as session:
+        async with session.get(
+            base, headers=_service_headers(base), proxy=proxy,
+            timeout=aiohttp.ClientTimeout(total=SPOTIFY_SERVICE_TIMEOUT),
+        ) as resp:
+            if resp.status != 200:
+                raise ValueError(f"главная HTTP {resp.status}")
+            page = await resp.text()
+        token_match = re.search(
+            r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)', page, re.IGNORECASE,
+        ) or re.search(
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']csrf-token', page, re.IGNORECASE,
+        )
+        if not token_match:
+            raise ValueError("нет csrf-токена")
+        headers = _service_headers(base, {"X-CSRF-TOKEN": token_match.group(1), "Content-Type": "application/json"})
+        await _service_json(session, "POST", base + "/getTrackData", json={"spotify_url": track_url}, headers=headers, proxy=proxy)
+        data = await _service_json(session, "POST", base + "/convert", json={"urls": track_url}, headers=headers, proxy=proxy)
+    if data.get("error"):
+        raise ValueError(f"сервис вернул ошибку: {str(data.get('message') or data.get('data'))[:80]}")
+    link = data.get("url")
+    if not link or not str(link).startswith("http"):
+        raise ValueError("нет ссылки в ответе")
+    return link
+
+
+async def _spotify_link_spotydown(track, proxy):
+    base = SPOTIFY_SERVICE_BASES["spotydown"]
+    track_url = f"https://open.spotify.com/track/{track['id']}"
+    headers = _service_headers(base, {"Content-Type": "application/json"})
+    async with aiohttp.ClientSession() as session:
+        meta = await _service_json(session, "POST", base + "/api/get-metadata", json={"url": track_url}, headers=headers, proxy=proxy)
+        items = ((meta or {}).get("apiResponse") or {}).get("data") or []
+        if not items or not items[0].get("url"):
+            raise ValueError("нет метаданных")
+        data = await _service_json(session, "POST", base + "/api/download-track", json={"url": items[0]["url"]}, headers=headers, proxy=proxy)
+    link = (data or {}).get("file_url")
+    if not link or not str(link).startswith("http"):
+        raise ValueError("нет ссылки в ответе")
+    return link
+
+
+async def _spotify_link_fabdl(track, proxy):
+    base = SPOTIFY_SERVICE_BASES["fabdl"]
+    track_url = f"https://open.spotify.com/track/{track['id']}"
+    headers = _service_headers(base)
+    async with aiohttp.ClientSession() as session:
+        info = await _service_json(session, "GET", base + "/spotify/get", params={"url": track_url}, headers=headers, proxy=proxy)
+        result = (info or {}).get("result") or {}
+        gid = result.get("gid")
+        track_key = result.get("id")
+        if not gid or not track_key:
+            raise ValueError("нет gid/id")
+        task = await _service_json(session, "GET", f"{base}/spotify/mp3-convert-task/{gid}/{track_key}", headers=headers, proxy=proxy)
+        for _ in range(30):
+            task_result = (task or {}).get("result") or {}
+            if task_result.get("download_url"):
+                path = task_result["download_url"]
+                return path if str(path).startswith("http") else base + path
+            tid = task_result.get("tid")
+            if not tid:
+                raise ValueError("нет tid")
+            await asyncio.sleep(1.5)
+            task = await _service_json(session, "GET", f"{base}/spotify/mp3-convert-progress/{tid}", headers=headers, proxy=proxy)
+    raise ValueError("конвертация не завершилась")
+
+
+SPOTIFY_SERVICE_LINKERS = {
+    "spotmate": _spotify_link_spotmate,
+    "spotydown": _spotify_link_spotydown,
+    "fabdl": _spotify_link_fabdl,
+}
+
+
+async def _spotify_fetch_file(link, output_dir, proxy):
+    path = os.path.join(output_dir, f"{uuid.uuid4()}.mp3")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                link, headers={"User-Agent": SPOTIFY_BROWSER_UA}, proxy=proxy,
+                timeout=aiohttp.ClientTimeout(total=240, sock_read=60),
+            ) as resp:
+                if resp.status != 200:
+                    raise ValueError(f"файл HTTP {resp.status}")
+                async with aiofiles.open(path, "wb") as f:
+                    async for chunk in resp.content.iter_chunked(65536):
+                        await f.write(chunk)
+        return path
+    except Exception:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        raise
+
+
+async def _spotify_via_service(service_key, track, output_dir, proxy):
+    link = await SPOTIFY_SERVICE_LINKERS[service_key](track, proxy)
+    path = await _spotify_fetch_file(link, output_dir, proxy)
+    try:
+        if os.path.getsize(path) < SPOTIFY_SERVICE_MIN_BYTES:
+            raise ValueError("файл слишком маленький")
+        kinds = await probe_stream_kinds(path)
+        if kinds is not None and "audio" not in kinds:
+            raise ValueError("в файле нет звука")
+        real = await asyncio.to_thread(_audio_length_seconds, path)
+        wanted = track.get("duration") or 0
+        if wanted and real and abs(real - wanted) > max(12, wanted * 0.12):
+            raise ValueError(f"длина {real}с вместо {wanted}с - не тот трек или превью")
+    except Exception:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        raise
+    return path
+
+
+async def _spotify_via_ytdlp(track, output_dir, query_url, cookies_text, proxy, deno_path, cancel_event):
+    entries = await asyncio.to_thread(_search_flat_sync, query_url, proxy, 8)
+    best = pick_search_candidate(entries, track["title"], track["artist"], track["duration"])
+    if not best:
+        raise ValueError("подходящих результатов нет")
+    target = _entry_url(best)
+    if not target:
+        raise ValueError("нет ссылки на результат")
+    file_path, _title, _channel, _lang, _quality = await download_media(
+        target, cookies_text=cookies_text, proxy=proxy, deno_path=deno_path,
+        audio_only=True, audio_codec="mp3", cancel_event=cancel_event,
+    )
+    if not file_path or not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
+        raise ValueError("файл не получен")
+    return file_path
+
+
+def build_spotify_providers(track, cookies_text):
+    query = f"{track['artist'].split(',')[0]} {track['title']}".strip()
+    encoded = urllib.parse.quote_plus(query)
+    providers = [
+        ("Spotmate", "service", "spotmate"),
+        ("Spotydown", "service", "spotydown"),
+        ("Fabdl", "service", "fabdl"),
+    ]
+    if parse_netscape_cookies(cookies_text, domain_filter="yandex"):
+        providers.append(("Яндекс.Музыка", "yandex", None))
+    providers.append(("YouTube Music", "ytdlp", f"https://music.youtube.com/search?q={encoded}#songs"))
+    providers.append(("YouTube", "ytdlp", f"ytsearch8:{query} audio"))
+    providers.append(("SoundCloud", "ytdlp", f"scsearch8:{query}"))
+    return providers
+
+
+async def download_spotify_track_with_fallbacks(
+    track, output_dir, cookies_text=None, proxy=None, deno_path=None,
+    prefer_flac=False, cancel_event=None, on_stage=None,
+):
+    errors = []
+    file_path = None
+    duration = 0
+    note = None
+
+    for name, kind, query_url in build_spotify_providers(track, cookies_text):
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelled()
+        if on_stage:
+            try:
+                await on_stage(name)
+            except Exception:
+                pass
+        try:
+            if kind == "service":
+                file_path = await _spotify_via_service(query_url, track, output_dir, proxy)
+            elif kind == "yandex":
+                file_path, duration = await _spotify_via_yandex(track, output_dir, cookies_text, prefer_flac)
+            else:
+                file_path = await _spotify_via_ytdlp(
+                    track, output_dir, query_url, cookies_text, proxy, deno_path, cancel_event,
+                )
+            if file_path:
+                logger.info(f"Spotify track {track['id']} downloaded via {name}")
+                break
+        except DownloadCancelled:
+            raise
+        except Exception as provider_err:
+            errors.append(f"{name}: {str(provider_err)[:120]}")
+            logger.warning(f"Spotify fallback {name} failed for {track['id']}: {provider_err}")
+            file_path = None
+
+    if not file_path:
+        preview_path = await download_spotify_preview(track, output_dir, proxy=proxy)
+        if preview_path:
+            file_path = preview_path
+            note = "⚠️ Полный трек найти не удалось - это 30-секундное превью Spotify."
+            logger.warning(f"Spotify track {track['id']}: only preview delivered; errors: {errors}")
+        else:
+            raise ValueError("Не удалось найти трек ни на одном сервисе:\n" + "\n".join(errors))
+
+    if file_path.lower().endswith(".mp3"):
+        await asyncio.to_thread(
+            _stamp_mp3_tags_sync, file_path, track["title"], track["artist"], track.get("album"),
+        )
+    real_duration = await asyncio.to_thread(_audio_length_seconds, file_path) or duration or track["duration"]
+    return {
+        "path": file_path,
+        "title": track["title"],
+        "artist": track["artist"] or "Unknown Artist",
+        "album": track.get("album"),
+        "duration": real_duration,
+        "note": note,
+    }
+
+
 async def _resolve_input_peer(client, peer_id):
     try:
         return await client.get_input_entity(peer_id)
@@ -2304,8 +3653,6 @@ async def _resolve_input_peer(client, peer_id):
 
 
 async def get_dialog_archived(client, peer_id):
-    """True/False — в архиве ли диалог с этим peer сейчас. None, если не удалось определить
-    (тогда трогать архивное состояние вообще не будем — не рискуем перепутать)."""
     try:
         input_peer = await _resolve_input_peer(client, peer_id)
         result = await client(GetPeerDialogsRequest(peers=[InputDialogPeer(input_peer)]))
@@ -2317,8 +3664,6 @@ async def get_dialog_archived(client, peer_id):
 
 
 async def get_dialog_muted(client, peer_id):
-    """True/False — заглушен ли диалог с этим peer прямо сейчас (по mute_until в будущем).
-    None, если не удалось определить."""
     try:
         input_peer = await _resolve_input_peer(client, peer_id)
         settings = await client(GetNotifySettingsRequest(peer=InputNotifyPeer(input_peer)))
@@ -2388,7 +3733,6 @@ STALE_DOWNLOAD_MAX_AGE = 60 * 60
 
 
 def cleanup_stale_downloads(base_dir, max_age=STALE_DOWNLOAD_MAX_AGE):
-    """Удаляет старые частичные файлы загрузок в base_dir. Возвращает число удалённых файлов."""
     removed = 0
     try:
         if not os.path.isdir(base_dir):
@@ -2429,41 +3773,27 @@ async def download_media(
     progress_loop = asyncio.get_running_loop()
     last_progress_ts = [0.0]
     last_activity_ts = [time.monotonic()]
-    speed_ema = [None]
-    bytes_samples = []
+    eta_tracker = DownloadEtaTracker()
+    incomplete_count = 0
 
     def progress_hook(d):
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelled()
-        if d.get('status') != 'downloading':
-            return
-        last_activity_ts[0] = time.monotonic()
-        if not on_progress:
+        status = d.get('status')
+        if status not in ('downloading', 'finished'):
             return
         now = time.monotonic()
-        downloaded = d.get('downloaded_bytes') or 0
-        total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
-        speed = d.get('speed') or 0
-        if downloaded and now:
-            bytes_samples.append((now, downloaded))
-            if len(bytes_samples) > 12:
-                bytes_samples.pop(0)
-            if len(bytes_samples) >= 2:
-                t0, b0 = bytes_samples[0]
-                dt = now - t0
-                db = downloaded - b0
-                if dt >= 0.8 and db > 0:
-                    speed = db / dt
-        if speed and speed > 0:
-            speed_ema[0] = speed if speed_ema[0] is None else (0.35 * speed + 0.65 * speed_ema[0])
-        if now - last_progress_ts[0] < 2.0:
+        if status == 'downloading':
+            last_activity_ts[0] = now
+        if not on_progress:
             return
-        eta = None
-        avg = speed_ema[0]
-        if avg and total and downloaded < total:
-            eta = (total - downloaded) / avg
-        elif d.get('eta') is not None:
-            eta = float(d['eta'])
+        try:
+            eta_tracker.feed(d, now)
+        except Exception:
+            return
+        if status != 'downloading' or now - last_progress_ts[0] < 2.0:
+            return
+        eta = eta_tracker.estimate(now)
         if eta is None or eta < 3:
             return
         last_progress_ts[0] = now
@@ -2507,6 +3837,8 @@ async def download_media(
                     if attempt >= max_attempts:
                         break
                     attempt += 1
+                    eta_tracker.reset()
+                    last_progress_ts[0] = 0.0
 
                     if cancel_event is not None and cancel_event.is_set():
                         raise DownloadCancelled()
@@ -2595,8 +3927,16 @@ async def download_media(
 
                     ydl_opts['progress_hooks'] = [progress_hook]
 
+                    class _PlanYDL(yt_dlp.YoutubeDL):
+                        def process_info(self, info_dict):
+                            try:
+                                eta_tracker.set_plan(info_dict)
+                            except Exception:
+                                pass
+                            return super().process_info(info_dict)
+
                     def _extract_and_download(ydl_opts=ydl_opts):
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        with _PlanYDL(ydl_opts) as ydl:
                             return ydl.extract_info(url, download=True)
 
                     try:
@@ -2638,6 +3978,29 @@ async def download_media(
                             'requested_format': video_format if not audio_only else None,
                             'duration': info_dict.get('duration'),
                         }
+                        stream_formats = info_dict.get('requested_formats') or [info_dict]
+                        expect_audio = any(
+                            bool(item.get('acodec')) and item.get('acodec') != 'none' for item in stream_formats
+                        )
+                        quality_info['expect_audio'] = expect_audio
+
+                        missing_stream = find_missing_stream(
+                            await probe_stream_kinds(file_path), audio_only, expect_audio,
+                        )
+                        if missing_stream:
+                            incomplete_count += 1
+                            try:
+                                os.remove(file_path)
+                            except Exception:
+                                pass
+                            last_error = IncompleteMediaError(missing_stream)
+                            if incomplete_count >= STREAM_RETRY_LIMIT:
+                                raise last_error
+                            logger.warning(
+                                f"Файл без дорожки '{missing_stream}', повтор {incomplete_count}/{STREAM_RETRY_LIMIT}: {url}"
+                            )
+                            await asyncio.sleep(1.5)
+                            continue
 
                         h = quality_info.get('height')
                         min_h = 720 if quality_mode == "raw" else (480 if quality_mode == "standard" else None)
@@ -2650,7 +4013,7 @@ async def download_media(
                             except Exception:
                                 pass
                             last_error = Exception(
-                                f"Раздобыли только {h}p (format {quality_info['format_id']}) — пробую другой клиент/метод"
+                                f"Раздобыли только {h}p (format {quality_info['format_id']}) - пробую другой клиент/метод"
                             )
                             await asyncio.sleep(1)
                             continue
@@ -2658,6 +4021,9 @@ async def download_media(
                         return file_path, title, channel, source_lang, quality_info
 
                     except DownloadCancelled:
+                        raise
+
+                    except IncompleteMediaError:
                         raise
 
                     except Exception as e:
@@ -2718,9 +4084,6 @@ async def get_myinstants_cover_path(base_dir):
 
 
 def clean_twitter_title(title):
-    """yt-dlp отдаёт заголовок твита как 'Имя канала - текст твита' — оставляем только
-    сам текст. У твитов без текста (только медиа) в этом же поле иногда остаётся голая
-    t.co-ссылка — в таком случае возвращаем пустую строку (без заголовка вообще)."""
     if not title:
         return title
     if " - " in title:
@@ -2731,9 +4094,6 @@ def clean_twitter_title(title):
 
 
 def clean_myinstants_title(title):
-    """Заголовок страницы myinstants приходит вида 'Название - Sound Button — www.myinstants.com',
-    но 'Sound Button' локализуется под язык страницы ('Звуковая кнопка' и т.п.) — вместо
-    попытки перечислить все варианты просто берём всё до первого ' - ', как и с твиттером."""
     if not title:
         return title
     if " - " in title:
@@ -2742,9 +4102,6 @@ def clean_myinstants_title(title):
 
 
 def clean_tenor_title(title):
-    """Заголовок страницы tenor.com приходит вида 'Название GIF - Название - Discover & Share
-    GIFs' — берём всё до первого ' - ' (как и myinstants/твиттер), затем убираем хвостовое
-    'GIF', которое там всегда приклеено к самому названию."""
     if not title:
         return title
     if " - " in title:
@@ -2754,8 +4111,6 @@ def clean_tenor_title(title):
 
 
 def sanitize_media_filename(name, max_len=120, fallback="audio"):
-    """Готовит название видео/трека для показа как имя файла: убирает переносы строк
-    и символы, недопустимые в именах файлов на большинстве ОС, режет по длине."""
     if not name:
         return fallback
     name = re.sub(r"[\r\n\t]+", " ", name).strip()
@@ -2776,20 +4131,28 @@ def convert_markdown_to_html(template: str, link: str) -> str:
 class YouTube_DLDMod(loader.Module):
     """Помогает скачивать видео с YouTube, TikTok и др. SponsorBlock вырезает рекламу, -s/-e берут только отрезок."""
 
-    __version__ = (3, 5, 1)
+    __version__ = (3, 5, 4)
 
     strings = {
         "name": "YouTube-DLD",
         "no_link": EMOJI_WARN + " <b>Пожалуйста, укажите ссылку на видео либо ответьте на сообщение с ней.</b>",
         "youtube_posts_unsupported": EMOJI_WARN + " <b>Посты YouTube временно не поддерживаются.</b>",
+        "suno_unsupported": EMOJI_WARN + " <b>Suno не поддерживается.</b>",
         "default_downloading": "<b>Загружаю видео.</b>\n\n" + EMOJI_CLOCK + " <code>{eta}</code>",
         "default_downloading_simple": "<b>Загружаю видео.</b>",
         "eta_unknown": "...",
         "default_error": "<b>Ошибка загрузки.</b>\n\n<code>{error}</code>",
-        "too_long": "Видео длиннее {minutes} мин. Скачивание отменено — лимит меняется в .cfg YouTube-DLD (max_duration).",
-        "cancelled": EMOJI_WARN + " <b>Загрузка отменена (.dlstop).</b>",
+        "too_long": "Видео длиннее {minutes} мин. Скачивание отменено - лимит меняется в .cfg YouTube-DLD (max_duration).",
+        "cancelled": EMOJI_WARN + " <b>Отменено (.dlstop).</b>",
         "nothing_to_cancel": EMOJI_WARN + " <b>Нет активных загрузок для отмены.</b>",
         "cancelled_ok": EMOJI_OK + " Остановлено загрузок: <b>{count}</b>",
+        "reply_compress_downloading": EMOJI_DOWNLOAD + " <b>Скачиваю видео из сообщения...</b>",
+        "reply_compress_working": EMOJI_COMPRESS + " <b>Сжимаю видео.</b>",
+        "reply_compress_eta": EMOJI_COMPRESS + " <b>Сжимаю видео.</b>\n\n" + EMOJI_INFO + " <code>Осталось ≈ {eta}</code>",
+        "reply_compress_done": EMOJI_COMPRESS + " Сжато: <b>{before}</b> → <b>{after}</b>",
+        "reply_compress_quality": EMOJI_VIDEO + " <b>{before}p</b> → <b>{after}p</b>",
+        "cancelled_ok_chat": EMOJI_OK + " Остановлено загрузок в этом чате: <b>{count}</b>",
+        "cancelled_ok_all": EMOJI_OK + " В этом чате загрузок нет, остановлено во всех чатах: <b>{count}</b>",
         "playlist_progress": EMOJI_DOWNLOAD + " <b>Плейлист {idx}/{total}</b>\n\n<code>{title}</code>",
         "default_response": "Вот [ваше видео]({link})! {quality}\n\n<code>{title}</code>",
         "default_music_response": "Вот [ваше аудио]({link})!\n\n<code>{title}</code>",
@@ -2806,49 +4169,49 @@ class YouTube_DLDMod(loader.Module):
         "cookies_required_error": EMOJI_CROSS + " <b>Ошибка куки.</b> Просьба вставить куки через команду <code>.cfg YouTube-DLD youtube_cookies</code>.",
         "supported_sites": """<tg-emoji emoji-id=6005986106703613755>🎥</tg-emoji> <b>Поддерживаемые сайты:</b>
 
-<tg-emoji emoji-id="5355235592844095825">🔴</tg-emoji> <b>YouTube</b> — youtube.com, youtu.be, music.youtube.com
-<tg-emoji emoji-id="5353034628263330616">🎵</tg-emoji> <b>TikTok</b> — tiktok.com, vt.tiktok.com, vm.tiktok.com
-<tg-emoji emoji-id="5355097780228470775">📸</tg-emoji> <b>Instagram</b> — instagram.com
-<tg-emoji emoji-id="5355148941878900494">🐦</tg-emoji> <b>X (Twitter)</b> — x.com, twitter.com
-<tg-emoji emoji-id="5355254460635428635">👥</tg-emoji> <b>Facebook</b> — facebook.com
-<tg-emoji emoji-id="5334764984142412896">🎬</tg-emoji> <b>Vimeo</b> — vimeo.com
-<tg-emoji emoji-id="5352759664457038886">🎮</tg-emoji> <b>Twitch</b> — twitch.tv
-<tg-emoji emoji-id="5352531593103686999">👽</tg-emoji> <b>Reddit</b> — reddit.com
+<tg-emoji emoji-id="5355235592844095825">🔴</tg-emoji> <b>YouTube</b> - youtube.com, youtu.be, music.youtube.com
+<tg-emoji emoji-id="5353034628263330616">🎵</tg-emoji> <b>TikTok</b> - tiktok.com, vt.tiktok.com, vm.tiktok.com
+<tg-emoji emoji-id="5355097780228470775">📸</tg-emoji> <b>Instagram</b> - instagram.com
+<tg-emoji emoji-id="5355148941878900494">🐦</tg-emoji> <b>X (Twitter)</b> - x.com, twitter.com
+<tg-emoji emoji-id="5355254460635428635">👥</tg-emoji> <b>Facebook</b> - facebook.com
+<tg-emoji emoji-id="5334764984142412896">🎬</tg-emoji> <b>Vimeo</b> - vimeo.com
+<tg-emoji emoji-id="5352759664457038886">🎮</tg-emoji> <b>Twitch</b> - twitch.tv
+<tg-emoji emoji-id="5352531593103686999">👽</tg-emoji> <b>Reddit</b> - reddit.com
 
 <b><tg-emoji emoji-id=5891249688933305846>🎵</tg-emoji> Музыка:</b>
-<tg-emoji emoji-id="5346296430166293639">🎧</tg-emoji> <b>Яндекс.Музыка</b> — music.yandex.ru
-<tg-emoji emoji-id="5345844509412444249">☁️</tg-emoji> <b>SoundCloud</b> — soundcloud.com
-<tg-emoji emoji-id="5451966206334513619">🎸</tg-emoji> <b>Bandcamp</b> — bandcamp.com
-<tg-emoji emoji-id="5346074681004801565">🟢</tg-emoji> <b>Spotify</b> — spotify.com
+<tg-emoji emoji-id="5346296430166293639">🎧</tg-emoji> <b>Яндекс.Музыка</b> - music.yandex.ru
+<tg-emoji emoji-id="5345844509412444249">☁️</tg-emoji> <b>SoundCloud</b> - soundcloud.com
+<tg-emoji emoji-id="5451966206334513619">🎸</tg-emoji> <b>Bandcamp</b> - bandcamp.com
+<tg-emoji emoji-id="5346074681004801565">🟢</tg-emoji> <b>Spotify</b> - spotify.com
 
 <b><tg-emoji emoji-id=5994750571041525522>🇷🇺</tg-emoji> Российские:</b>
-<tg-emoji emoji-id="5298747646096187189">▶️</tg-emoji> <b>RuTube</b> — rutube.ru
-<tg-emoji emoji-id="5278229754099540071">🔵</tg-emoji> <b>ВКонтакте</b> — vk.com
-<tg-emoji emoji-id="5310076528577491230">🟠</tg-emoji> <b>Одноклассники</b> — ok.ru
+<tg-emoji emoji-id="5298747646096187189">▶️</tg-emoji> <b>RuTube</b> - rutube.ru
+<tg-emoji emoji-id="5278229754099540071">🔵</tg-emoji> <b>ВКонтакте</b> - vk.com
+<tg-emoji emoji-id="5310076528577491230">🟠</tg-emoji> <b>Одноклассники</b> - ok.ru
 
-Полный список поддерживаемых сайтов — <a href="https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md">тут</a>.
+Полный список поддерживаемых сайтов - <a href="https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md">тут</a>.
 
 <b><tg-emoji emoji-id=5891243564309942507>📝</tg-emoji> Команды:</b>
-▫️ .dlvideo <ссылка> — скачать видео
-▫️ .dlvideo -a <ссылка> — скачать аудио
-▫️ .dlvideo -s 1:30 -e 5:00 <ссылка> — только отрезок (можно и без -e)
-▫️ .dlvideo -p <ссылка на плейлист> — скачать плейлист целиком (до 30 роликов, каждый отдельным сообщением)
-▫️ .dvlist — список сайтов
-▫️ .sblock — настройки SponsorBlock (инлайн-меню)
-▫️ .dlwl — вкл/выкл автозагрузку в этом чате, .dlwl <id/@username> — конкретный чат, .dlwl list — список
-▫️ .dlvo — то же самое, что .dlvideo, но с переводом озвучки
-▫️ .dlstop — остановить все активные загрузки (идущие и в очереди), сразу во всех чатах""",
+▫️ .dlvideo <ссылка> - скачать видео
+▫️ .dlvideo -a <ссылка> - скачать аудио
+▫️ .dlvideo -s 1:30 -e 5:00 <ссылка> - только отрезок (можно и без -e)
+▫️ .dlvideo -p <ссылка на плейлист> - скачать плейлист целиком (до 30 роликов, каждый отдельным сообщением)
+▫️ .dvlist - список сайтов
+▫️ .sblock - настройки SponsorBlock (инлайн-меню)
+▫️ .dlwl - вкл/выкл автозагрузку в этом чате, .dlwl <id/@username> - конкретный чат, .dlwl list - список
+▫️ .dlvo - то же самое, что .dlvideo, но с переводом озвучки
+▫️ .dlstop - остановить все активные загрузки (идущие и в очереди), сразу во всех чатах""",
         "sb_state_on": "включён ✅",
         "sb_state_off": "выключен 🚫",
-        "sb_main_text": EMOJI_SCISSORS + " <b>SponsorBlock</b> — {state}\n\n" + EMOJI_CHECK + " — вырежется при скачивании, " + EMOJI_CROSS + " — останется в видео.\nУ пункта с " + EMOJI_GEAR + " есть отдельные настройки.",
-        "sb_master_label": "✂️ SponsorBlock — {state}",
+        "sb_main_text": EMOJI_SCISSORS + " <b>SponsorBlock</b> - {state}\n\n" + EMOJI_CHECK + " - вырежется при скачивании, " + EMOJI_CROSS + " - останется в видео.\nУ пункта с " + EMOJI_GEAR + " есть отдельные настройки.",
+        "sb_master_label": "✂️ SponsorBlock - {state}",
         "sb_close": "❌ Закрыть",
         "sb_cut_answer": "✅ Буду вырезать",
         "sb_keep_answer": "❌ Оставляю в видео",
         "sb_on_answer": "✅ Включено",
         "sb_off_answer": "🚫 Выключено",
         "sb_music_label": "🎵 Немузыкальный момент",
-        "sb_music_text": "{label}\n\nМомент внутри музыкального ролика, где самой музыки нет — например, устная подводка перед клипом.\n\nСейчас: <b>{state}</b>\n\nТолько на music.youtube.com: <b>{music_only}</b>\n<i>Если включено — вырезается только когда ссылка с music.youtube.com, на обычном youtube.com сегмент не трогается.</i>",
+        "sb_music_text": "{label}\n\nМомент внутри музыкального ролика, где самой музыки нет - например, устная подводка перед клипом.\n\nСейчас: <b>{state}</b>\n\nТолько на music.youtube.com: <b>{music_only}</b>\n<i>Если включено - вырезается только когда ссылка с music.youtube.com, на обычном youtube.com сегмент не трогается.</i>",
         "sb_state_cut": "вырезается",
         "sb_state_keep": "остаётся в видео",
         "sb_yes": "да",
@@ -2860,7 +4223,7 @@ class YouTube_DLDMod(loader.Module):
         "sb_saved": "Сохранено",
         "vo_translating": EMOJI_MIC + " <b>Перевожу озвучку.</b>\n\n" + EMOJI_INFO + " <code>Осталось ≈ {eta}</code>",
         "vo_translating_simple": EMOJI_MIC + " <b>Перевожу озвучку.</b>",
-        "vo_failed": EMOJI_WARN + " Озвучка не получилась: <code>{error}</code>\n\nОтправляю видео без перевода...",
+        "vo_failed": EMOJI_WARN + " Не получилось перевести озвучку: <code>{error}</code>\n\nОтправляю видео без перевода...",
         "cat_sponsor": "📢 Спонсор",
         "cat_interaction": "🔔 Подписка",
         "cat_selfpromo": "🎗 Самореклама",
@@ -2874,14 +4237,22 @@ class YouTube_DLDMod(loader.Module):
     strings_en = {
         "no_link": EMOJI_WARN + " <b>Please provide a video link, or reply to a message that has one.</b>",
         "youtube_posts_unsupported": EMOJI_WARN + " <b>YouTube posts are temporarily not supported.</b>",
+        "suno_unsupported": EMOJI_WARN + " <b>Suno is not supported.</b>",
         "default_downloading": "<b>Downloading the video.</b>\n\n" + EMOJI_CLOCK + " <code>{eta}</code>",
         "default_downloading_simple": "<b>Downloading the video.</b>",
         "eta_unknown": "...",
         "default_error": "<b>Download failed.</b>\n\n<code>{error}</code>",
-        "too_long": "The video is longer than {minutes} min. Download cancelled — the limit is set in .cfg YouTube-DLD (max_duration).",
+        "too_long": "The video is longer than {minutes} min. Download cancelled - the limit is set in .cfg YouTube-DLD (max_duration).",
         "cancelled": EMOJI_WARN + " <b>Download cancelled (.dlstop).</b>",
         "nothing_to_cancel": EMOJI_WARN + " <b>No active downloads to cancel.</b>",
         "cancelled_ok": EMOJI_OK + " Downloads stopped: <b>{count}</b>",
+        "reply_compress_downloading": EMOJI_DOWNLOAD + " <b>Downloading the video from the message...</b>",
+        "reply_compress_working": EMOJI_COMPRESS + " <b>Compressing the video.</b>",
+        "reply_compress_eta": EMOJI_COMPRESS + " <b>Compressing the video.</b>\n\n" + EMOJI_INFO + " <code>≈ {eta} remaining</code>",
+        "reply_compress_done": EMOJI_COMPRESS + " Compressed: <b>{before}</b> → <b>{after}</b>",
+        "reply_compress_quality": EMOJI_VIDEO + " <b>{before}p</b> → <b>{after}p</b>",
+        "cancelled_ok_chat": EMOJI_OK + " Downloads stopped in this chat: <b>{count}</b>",
+        "cancelled_ok_all": EMOJI_OK + " No downloads in this chat, stopped in all chats: <b>{count}</b>",
         "playlist_progress": EMOJI_DOWNLOAD + " <b>Playlist {idx}/{total}</b>\n\n<code>{title}</code>",
         "default_response": "Here's [your video]({link})! {quality}\n\n<code>{title}</code>",
         "default_music_response": "Here's [your audio]({link})!\n\n<code>{title}</code>",
@@ -2898,49 +4269,49 @@ class YouTube_DLDMod(loader.Module):
         "cookies_required_error": EMOJI_CROSS + " <b>Cookies error.</b> Please add cookies via <code>.cfg YouTube-DLD youtube_cookies</code>.",
         "supported_sites": """<tg-emoji emoji-id=6005986106703613755>🎥</tg-emoji> <b>Supported sites:</b>
 
-<tg-emoji emoji-id="5355235592844095825">🔴</tg-emoji> <b>YouTube</b> — youtube.com, youtu.be, music.youtube.com
-<tg-emoji emoji-id="5353034628263330616">🎵</tg-emoji> <b>TikTok</b> — tiktok.com, vt.tiktok.com, vm.tiktok.com
-<tg-emoji emoji-id="5355097780228470775">📸</tg-emoji> <b>Instagram</b> — instagram.com
-<tg-emoji emoji-id="5355148941878900494">🐦</tg-emoji> <b>X (Twitter)</b> — x.com, twitter.com
-<tg-emoji emoji-id="5355254460635428635">👥</tg-emoji> <b>Facebook</b> — facebook.com
-<tg-emoji emoji-id="5334764984142412896">🎬</tg-emoji> <b>Vimeo</b> — vimeo.com
-<tg-emoji emoji-id="5352759664457038886">🎮</tg-emoji> <b>Twitch</b> — twitch.tv
-<tg-emoji emoji-id="5352531593103686999">👽</tg-emoji> <b>Reddit</b> — reddit.com
+<tg-emoji emoji-id="5355235592844095825">🔴</tg-emoji> <b>YouTube</b> - youtube.com, youtu.be, music.youtube.com
+<tg-emoji emoji-id="5353034628263330616">🎵</tg-emoji> <b>TikTok</b> - tiktok.com, vt.tiktok.com, vm.tiktok.com
+<tg-emoji emoji-id="5355097780228470775">📸</tg-emoji> <b>Instagram</b> - instagram.com
+<tg-emoji emoji-id="5355148941878900494">🐦</tg-emoji> <b>X (Twitter)</b> - x.com, twitter.com
+<tg-emoji emoji-id="5355254460635428635">👥</tg-emoji> <b>Facebook</b> - facebook.com
+<tg-emoji emoji-id="5334764984142412896">🎬</tg-emoji> <b>Vimeo</b> - vimeo.com
+<tg-emoji emoji-id="5352759664457038886">🎮</tg-emoji> <b>Twitch</b> - twitch.tv
+<tg-emoji emoji-id="5352531593103686999">👽</tg-emoji> <b>Reddit</b> - reddit.com
 
 <b><tg-emoji emoji-id=5891249688933305846>🎵</tg-emoji> Music:</b>
-<tg-emoji emoji-id="5346296430166293639">🎧</tg-emoji> <b>Yandex Music</b> — music.yandex.ru
-<tg-emoji emoji-id="5345844509412444249">☁️</tg-emoji> <b>SoundCloud</b> — soundcloud.com
-<tg-emoji emoji-id="5451966206334513619">🎸</tg-emoji> <b>Bandcamp</b> — bandcamp.com
-<tg-emoji emoji-id="5346074681004801565">🟢</tg-emoji> <b>Spotify</b> — spotify.com
+<tg-emoji emoji-id="5346296430166293639">🎧</tg-emoji> <b>Yandex Music</b> - music.yandex.ru
+<tg-emoji emoji-id="5345844509412444249">☁️</tg-emoji> <b>SoundCloud</b> - soundcloud.com
+<tg-emoji emoji-id="5451966206334513619">🎸</tg-emoji> <b>Bandcamp</b> - bandcamp.com
+<tg-emoji emoji-id="5346074681004801565">🟢</tg-emoji> <b>Spotify</b> - spotify.com
 
 <b><tg-emoji emoji-id=5994750571041525522>🇷🇺</tg-emoji> Russian:</b>
-<tg-emoji emoji-id="5298747646096187189">▶️</tg-emoji> <b>RuTube</b> — rutube.ru
-<tg-emoji emoji-id="5278229754099540071">🔵</tg-emoji> <b>VK</b> — vk.com
-<tg-emoji emoji-id="5310076528577491230">🟠</tg-emoji> <b>Odnoklassniki</b> — ok.ru
+<tg-emoji emoji-id="5298747646096187189">▶️</tg-emoji> <b>RuTube</b> - rutube.ru
+<tg-emoji emoji-id="5278229754099540071">🔵</tg-emoji> <b>VK</b> - vk.com
+<tg-emoji emoji-id="5310076528577491230">🟠</tg-emoji> <b>Odnoklassniki</b> - ok.ru
 
-Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md">here</a>.
+Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md">here</a>.
 
 <b><tg-emoji emoji-id=5891243564309942507>📝</tg-emoji> Commands:</b>
-▫️ .dlvideo <link> — download video
-▫️ .dlvideo -a <link> — download audio
-▫️ .dlvideo -s 1:30 -e 5:00 <link> — just a clip (-e is optional)
-▫️ .dlvideo -p <playlist link> — download the whole playlist (up to 30 videos, each as a separate message)
-▫️ .dvlist — list of supported sites
-▫️ .sblock — SponsorBlock settings (inline menu)
-▫️ .dlwl — toggle auto-download in this chat, .dlwl <id/@username> — specific chat, .dlwl list — list of chats
-▫️ .dlvo — same as .dlvideo, but with voice-over translation
-▫️ .dlstop — stop all active downloads (running and queued), across every chat at once""",
+▫️ .dlvideo <link> - download video
+▫️ .dlvideo -a <link> - download audio
+▫️ .dlvideo -s 1:30 -e 5:00 <link> - just a clip (-e is optional)
+▫️ .dlvideo -p <playlist link> - download the whole playlist (up to 30 videos, each as a separate message)
+▫️ .dvlist - list of supported sites
+▫️ .sblock - SponsorBlock settings (inline menu)
+▫️ .dlwl - toggle auto-download in this chat, .dlwl <id/@username> - specific chat, .dlwl list - list of chats
+▫️ .dlvo - same as .dlvideo, but with voice-over translation
+▫️ .dlstop - stop all active downloads (running and queued), across every chat at once""",
         "sb_state_on": "enabled ✅",
         "sb_state_off": "disabled 🚫",
-        "sb_main_text": EMOJI_SCISSORS + " <b>SponsorBlock</b> — {state}\n\n" + EMOJI_CHECK + " — will be cut on download, " + EMOJI_CROSS + " — stays in the video.\nThe item with " + EMOJI_GEAR + " has its own extra settings.",
-        "sb_master_label": "✂️ SponsorBlock — {state}",
+        "sb_main_text": EMOJI_SCISSORS + " <b>SponsorBlock</b> - {state}\n\n" + EMOJI_CHECK + " - will be cut on download, " + EMOJI_CROSS + " - stays in the video.\nThe item with " + EMOJI_GEAR + " has its own extra settings.",
+        "sb_master_label": "✂️ SponsorBlock - {state}",
         "sb_close": "❌ Close",
         "sb_cut_answer": "✅ Will cut",
         "sb_keep_answer": "❌ Leaving it in",
         "sb_on_answer": "✅ Enabled",
         "sb_off_answer": "🚫 Disabled",
         "sb_music_label": "🎵 Non-music moment",
-        "sb_music_text": "{label}\n\nA moment inside a music video where there's no actual music — e.g. a spoken intro before the song.\n\nRight now: <b>{state}</b>\n\nOnly on music.youtube.com: <b>{music_only}</b>\n<i>If enabled, it's only cut when the link is from music.youtube.com — on regular youtube.com the segment is left alone.</i>",
+        "sb_music_text": "{label}\n\nA moment inside a music video where there's no actual music - e.g. a spoken intro before the song.\n\nRight now: <b>{state}</b>\n\nOnly on music.youtube.com: <b>{music_only}</b>\n<i>If enabled, it's only cut when the link is from music.youtube.com - on regular youtube.com the segment is left alone.</i>",
         "sb_state_cut": "will be cut",
         "sb_state_keep": "stays in the video",
         "sb_yes": "yes",
@@ -2976,52 +4347,92 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
         return "x86_64-unknown-linux-gnu"
 
     async def _resume_pending_downloads(self, client):
-        """Если процесс упал посреди загрузки (крашнулся без лога, OOM и т.п.), при следующем
-        старте здесь найдутся "осиротевшие" записи в self.db — пробуем продолжить их сами,
-        без участия юзера. Максимум 2 попытки на загрузку, дальше — молча сдаёмся и чистим."""
         active_downloads = self.get("active_downloads", {})
         if not active_downloads:
             return
 
         MAX_RESUME_ATTEMPTS = 2
+        CRASH_TEXT_SECONDS = 6
+        crash_text = f"{EMOJI_WARN} <b>Краш, повторяю попытку...</b>"
+
+        def drop(job_id):
+            active_downloads.pop(job_id, None)
+            self.set("active_downloads", active_downloads)
+
+        async def delete_quietly(chat_id, msg_id):
+            if not msg_id:
+                return
+            try:
+                await client.delete_messages(chat_id, msg_id)
+            except Exception:
+                pass
+
         for resume_job_id, entry in list(active_downloads.items()):
+            kind = entry.get("kind", "download")
             attempts = entry.get("attempts", 0)
             chat_id = entry.get("chat_id")
             message_id = entry.get("message_id")
-
-            if attempts >= MAX_RESUME_ATTEMPTS:
-                active_downloads.pop(resume_job_id, None)
-                self.set("active_downloads", active_downloads)
-                try:
-                    await client.send_message(
-                        chat_id,
-                        f"{EMOJI_WARN} <b>Загрузка сорвалась несколько раз подряд, отменяю.</b>",
-                        parse_mode="HTML",
-                        reply_to=message_id,
-                    )
-                except Exception:
-                    pass
-                continue
+            stale_status_msg_id = entry.get("status_msg_id")
+            reply_to_id = entry.get("reply_to_id")
+            anchor_id = reply_to_id or entry.get("topic_id")
 
             try:
                 orig_message = await client.get_messages(chat_id, ids=message_id)
             except Exception:
                 orig_message = None
 
-            if not orig_message:
-                active_downloads.pop(resume_job_id, None)
-                self.set("active_downloads", active_downloads)
+            own = entry.get("own")
+            if own is None:
+                own = bool(orig_message and getattr(orig_message, "out", False))
+
+            logger.info(f"Возобновление после перезапуска: {resume_job_id} ({kind}), попытка {attempts + 1}")
+
+            if attempts >= MAX_RESUME_ATTEMPTS:
+                drop(resume_job_id)
+                give_up_text = f"{EMOJI_WARN} <b>Не удалось скачать несколько раз подряд, отменяю.</b>"
+                if stale_status_msg_id and stale_status_msg_id != message_id:
+                    await delete_quietly(chat_id, stale_status_msg_id)
+                try:
+                    await client.send_message(
+                        chat_id, give_up_text, parse_mode="HTML",
+                        reply_to=message_id if orig_message else anchor_id,
+                    )
+                except Exception:
+                    pass
                 continue
 
-            stale_status_msg_id = entry.get("status_msg_id")
+            if not orig_message and not own:
+                drop(resume_job_id)
+                continue
 
-            active_downloads[resume_job_id]["attempts"] = attempts + 1
-            self.set("active_downloads", active_downloads)
+            if kind == "compress":
+                try:
+                    reply_msg = await client.get_messages(chat_id, ids=reply_to_id) if reply_to_id else None
+                except Exception:
+                    reply_msg = None
+                if not reply_msg:
+                    drop(resume_job_id)
+                    await delete_quietly(chat_id, stale_status_msg_id)
+                    continue
+                try:
+                    seed = await client.send_message(chat_id, crash_text, parse_mode="HTML", reply_to=reply_to_id)
+                except Exception as seed_err:
+                    logger.warning(f"Не удалось возобновить сжатие после перезапуска: {seed_err}")
+                    drop(resume_job_id)
+                    continue
+                self._attempt_carry[(chat_id, seed.id)] = attempts + 1
+                drop(resume_job_id)
+                await delete_quietly(chat_id, stale_status_msg_id)
+                try:
+                    await self._compress_replied_video(seed, reply_msg)
+                except Exception as resume_err:
+                    logger.warning(f"Не удалось продолжить сжатие после перезапуска: {resume_err}")
+                continue
 
             resolved_link = entry.get("link")
             resolved_args_raw = entry.get("args_raw")
 
-            if not resolved_link:
+            if not resolved_link and orig_message:
                 resolved_link = find_video_link_in_message(orig_message)
                 if not resolved_link:
                     try:
@@ -3032,42 +4443,148 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                         resolved_link = find_video_link_in_message(reply_msg)
 
             if not resolved_link:
-                debug_text = (orig_message.raw_text or "")[:200]
-                active_downloads.pop(resume_job_id, None)
-                self.set("active_downloads", active_downloads)
+                debug_text = ((orig_message.raw_text if orig_message else "") or "")[:200]
+                drop(resume_job_id)
                 fail_text = (
                     f"{EMOJI_WARN} <b>Не удалось возобновить загрузку после краша: "
-                    f"в сообщении не найдена ссылка.</b>\n\n"
+                    f"не удалось найти ссылку в сообщении.</b>\n\n"
                     f"<code>{html_escaping.escape(debug_text) or '(пусто)'}</code>"
                 )
                 try:
-                    await orig_message.edit(fail_text, parse_mode="HTML")
+                    if orig_message and getattr(orig_message, "out", False):
+                        await orig_message.edit(fail_text, parse_mode="HTML")
+                    else:
+                        await client.send_message(chat_id, fail_text, parse_mode="HTML", reply_to=message_id if orig_message else anchor_id)
                 except Exception:
-                    try:
-                        await client.send_message(chat_id, fail_text, parse_mode="HTML", reply_to=message_id)
-                    except Exception:
-                        pass
+                    pass
                 continue
 
-            try:
-                await orig_message.edit(
-                    f"{EMOJI_WARN} <b>Краш, повторяю попытку...</b>", parse_mode="HTML"
-                )
-            except Exception:
-                pass
+            if not own:
+                active_downloads[resume_job_id]["attempts"] = attempts + 1
+                self.set("active_downloads", active_downloads)
+                try:
+                    await self._dlvideo_impl(
+                        orig_message, force_translate=entry.get("force_translate", False),
+                        link_override=resolved_link, quiet=True, args_override=resolved_args_raw,
+                    )
+                    if stale_status_msg_id and stale_status_msg_id != orig_message.id:
+                        await delete_quietly(chat_id, stale_status_msg_id)
+                except Exception as resume_err:
+                    logger.warning(f"Не удалось продолжить загрузку после перезапуска: {resume_err}")
+                continue
+
+            seed = None
+            if orig_message and getattr(orig_message, "out", False):
+                try:
+                    seed = await orig_message.edit(crash_text, parse_mode="HTML")
+                except Exception as edit_err:
+                    if is_not_modified_error(edit_err):
+                        seed = orig_message
+            if seed is None:
+                try:
+                    seed = await client.send_message(chat_id, crash_text, parse_mode="HTML", reply_to=anchor_id)
+                except Exception as seed_err:
+                    logger.warning(f"Не удалось возобновить загрузку после перезапуска: {seed_err}")
+                    drop(resume_job_id)
+                    continue
+
+            if seed.id == message_id:
+                active_downloads[resume_job_id]["attempts"] = attempts + 1
+                self.set("active_downloads", active_downloads)
+            else:
+                self._attempt_carry[(chat_id, seed.id)] = attempts + 1
+                drop(resume_job_id)
+
+            if stale_status_msg_id and stale_status_msg_id != seed.id and stale_status_msg_id != message_id:
+                await delete_quietly(chat_id, stale_status_msg_id)
+
+            await asyncio.sleep(CRASH_TEXT_SECONDS)
 
             try:
                 await self._dlvideo_impl(
-                    orig_message, force_translate=entry.get("force_translate", False),
-                    link_override=resolved_link, quiet=True, args_override=resolved_args_raw,
+                    seed, force_translate=entry.get("force_translate", False),
+                    link_override=resolved_link, args_override=resolved_args_raw,
                 )
-                if not getattr(orig_message, "out", True) and stale_status_msg_id and stale_status_msg_id != orig_message.id:
-                    try:
-                        await client.delete_messages(chat_id, stale_status_msg_id)
-                    except Exception:
-                        pass
             except Exception as resume_err:
                 logger.warning(f"Не удалось продолжить загрузку после перезапуска: {resume_err}")
+
+    async def _ensure_log_topic(self, client, force=False):
+        forum_channel_id = self.db.get("heroku.forums", "channel_id", None)
+        if not forum_channel_id:
+            return None, None
+        if not force and self.get("log_topic_id") and self.get("log_channel_id") == forum_channel_id:
+            return forum_channel_id, self.get("log_topic_id")
+
+        async with self._log_topic_lock:
+            if not force and self.get("log_topic_id") and self.get("log_channel_id") == forum_channel_id:
+                return forum_channel_id, self.get("log_topic_id")
+            try:
+                from herokutl.tl.functions.channels import GetForumTopicsRequest
+                from herokutl.tl.types import ForumTopicDeleted
+
+                entity = await client.get_entity(forum_channel_id)
+                topic_id = None
+                try:
+                    try:
+                        found = await client(GetForumTopicsRequest(
+                            peer=entity, offset_date=None, offset_id=0, offset_topic=0,
+                            limit=100, q=LOG_TOPIC_TITLE,
+                        ))
+                    except TypeError:
+                        found = await client(GetForumTopicsRequest(
+                            peer=entity, offset_date=None, offset_id=0, offset_topic=0, limit=100,
+                        ))
+                    for found_topic in found.topics:
+                        if isinstance(found_topic, ForumTopicDeleted):
+                            continue
+                        if getattr(found_topic, "title", None) == LOG_TOPIC_TITLE:
+                            topic_id = found_topic.id
+                            break
+                except Exception as search_err:
+                    logger.warning(f"YouTube-DLD: поиск топика логов не удался: {search_err}")
+
+                created_now = False
+                if topic_id is None:
+                    topic = await utils.asset_forum_topic(
+                        client, self.db, forum_channel_id, LOG_TOPIC_TITLE,
+                        description=LOG_TOPIC_DESCRIPTION,
+                    )
+                    topic_id = topic.id
+                    created_now = True
+
+                self.set("log_topic_id", topic_id)
+                self.set("log_channel_id", forum_channel_id)
+
+                if created_now:
+                    try:
+                        async for topic_msg in client.iter_messages(entity, reply_to=topic_id, limit=1, reverse=True):
+                            await client(UpdatePinnedMessageRequest(peer=entity, id=topic_msg.id, silent=True))
+                            break
+                    except Exception:
+                        pass
+                return forum_channel_id, topic_id
+            except Exception as ensure_err:
+                logger.warning(f"YouTube-DLD: не удалось получить топик '{LOG_TOPIC_TITLE}': {ensure_err}")
+                return None, None
+
+    async def _send_log_to_topic(self, client, log_text):
+        for force in (False, True):
+            channel_id, topic_id = await self._ensure_log_topic(client, force=force)
+            if not channel_id or not topic_id:
+                return False
+            try:
+                if await self.inline.bot.send_message(
+                    to_bot_chat_id(channel_id), log_text, message_thread_id=topic_id,
+                ):
+                    return True
+            except Exception as bot_err:
+                logger.warning(f"YouTube-DLD: лог от бота не отправлен: {type(bot_err).__name__}: {bot_err}")
+            try:
+                await client.send_message(channel_id, log_text, parse_mode="HTML", reply_to=topic_id)
+                return True
+            except Exception as user_err:
+                logger.warning(f"YouTube-DLD: лог от юзербота не отправлен: {type(user_err).__name__}: {user_err}")
+        return False
 
     async def client_ready(self, client, db):
         self._client = client
@@ -3075,29 +4592,9 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
         cleanup_stale_downloads(utils.get_base_dir())
 
         try:
-            forum_channel_id = db.get("heroku.forums", "channel_id", None)
-            if forum_channel_id:
-                topic = await utils.asset_forum_topic(
-                    client,
-                    db,
-                    forum_channel_id,
-                    "YouTube-DLD Logs",
-                    description="📃 Сюда прилетают логи автозагрузки модуля YouTube-DLD (тихие сбои: неподдерживаемая ссылка, ошибка скачивания и т.п.).",
-                )
-                is_new = self.get("log_topic_id") != topic.id
-                self.set("log_topic_id", topic.id)
-                self.set("log_channel_id", forum_channel_id)
-
-                if is_new:
-                    try:
-                        channel_entity = await client.get_entity(forum_channel_id)
-                        async for topic_msg in client.iter_messages(forum_channel_id, reply_to=topic.id, limit=1):
-                            await client(UpdatePinnedMessageRequest(peer=channel_entity, id=topic_msg.id, silent=True))
-                            break
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+            await self._ensure_log_topic(client, force=True)
+        except Exception as topic_err:
+            logger.warning(f"YouTube-DLD: не удалось подготовить топик логов: {topic_err}")
 
         deno_path = Path("deno")
         deno_which = shutil.which("deno")
@@ -3145,6 +4642,9 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
     def __init__(self):
         self._download_queue = DownloadTurnQueue()
         self._active_jobs = {}
+        self._inline_blocked = {}
+        self._attempt_carry = {}
+        self._log_topic_lock = asyncio.Lock()
         self.config = loader.ModuleConfig(
             loader.ConfigValue(
                 "show_link",
@@ -3157,22 +4657,22 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                 self.strings["default_downloading"],
                 EMOJI_DOWNLOAD + " перед этим текстом добавляется в коде и не редактируется здесь.\n\n"
                 "Доступные плейсхолдеры (писать ровно так, с фигурными скобками):\n"
-                "{attempt} — номер попытки, {method} — способ (напрямую/куки/прокси), "
-                "{eta} — оставшееся время (обновляется во время скачивания, примерно раз в 3 секунды)",
+                "{attempt} - номер попытки, {method} - способ (напрямую/куки/прокси), "
+                "{eta} - оставшееся время (обновляется во время скачивания, примерно раз в 3 секунды)",
             ),
             loader.ConfigValue(
                 "error_text",
                 self.strings["default_error"],
                 EMOJI_WARN + " перед этим текстом добавляется в коде и не редактируется здесь.\n\n"
                 "Доступный плейсхолдер (писать ровно так, с фигурными скобками):\n"
-                "{error} — текст самой ошибки",
+                "{error} - текст самой ошибки",
             ),
             loader.ConfigValue(
                 "response_text",
                 self.strings["default_response"],
                 "Ответ после загрузки видео. Иконка сайта добавляется в коде перед текстом и не "
-                "редактируется здесь.\n\nДоступные плейсхолдеры: {title} — название видео, "
-                "{quality} — разрешение и кодек (например \"720p | h264\"), пусто для аудио."
+                "редактируется здесь.\n\nДоступные плейсхолдеры: {title} - название видео, "
+                "{quality} - разрешение и кодек (например \"720p | h264\"), пусто для аудио."
             ),
             loader.ConfigValue(
                 "music_response_text",
@@ -3188,13 +4688,14 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
             loader.ConfigValue(
                 "youtube_cookies",
                 [],
-                EMOJI_COOKIE + " Куки Netscape (ТЕКСТОМ!) — каждый сайт ОТДЕЛЬНЫМ элементом "
-                "(«Добавить элемент»). YouTube, Яндекс.Музыка, VK, Instagram, Twitter/X — "
+                EMOJI_COOKIE + " Куки Netscape (ТЕКСТОМ!) - каждый сайт ОТДЕЛЬНЫМ элементом "
+                "(«Добавить элемент»). YouTube, Яндекс.Музыка, Spotify, VK, Instagram, Twitter/X - "
                 "модуль сам оставит только нужные строки по доменам.\n\n"
-                "Как получить: Cookie-Editor → Export → Netscape "
-                "(youtube.com/robots.txt, music.yandex.ru/robots.txt, …).\n"
-                "Можно вставлять весь экспорт — лишнее срежется при сохранении.\n"
-                "Начинается с: # Netscape HTTP Cookie File",
+                "Как получить: [Cookie-Editor](https://chromewebstore.google.com/detail/cookie-editor/hlkenndednhfkekhgcdicdfddnkalmdm) "
+                "→ Export → Netscape (youtube.com/robots.txt, music.yandex.ru/robots.txt, …).\n"
+                "Можно вставлять весь экспорт - лишнее срежется при сохранении.\n"
+                "Начинается с: # Netscape HTTP Cookie File\n\n"
+                "Именно это расширение - на других экспорт может отработать некорректно.",
                 validator=loader.validators.Series(validator=loader.validators.String()),
                 on_change=self._on_youtube_cookies_change,
             ),
@@ -3205,7 +4706,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                 "Форматы:\n"
                 "• HTTP: http://user:pass@host:port\n"
                 "• SOCKS5: socks5://host:port\n\n"
-                "Пусто — прокси не используется. Заполнено — пробуем через прокси, затем куки, затем напрямую.\n\n"
+                "Пусто - прокси не используется. Заполнено - пробуем через прокси, затем куки, затем напрямую.\n\n"
                 + EMOJI_WARN + " Trojan/VLESS не поддерживаются!",
                 validator=loader.validators.Hidden(),
             ),
@@ -3219,14 +4720,14 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
             loader.ConfigValue(
                 "auto_quality",
                 True,
-                "🎞 Умное качество. Если интернет достаточно быстрый и стабильный — качаю качество "
+                "🎞 Умное качество. Если интернет достаточно быстрый и стабильный - качаю качество "
                 "получше и сжимаю. Дольше, но чётче.",
                 validator=loader.validators.Boolean(),
             ),
             loader.ConfigValue(
                 "max_duration",
                 0,
-                "<tg-emoji emoji-id=5900104897885376843>🕓</tg-emoji> Лимит длительности видео в минутах (только YouTube). 0 — без лимита. "
+                "<tg-emoji emoji-id=5900104897885376843>🕓</tg-emoji> Лимит длительности видео в минутах (только YouTube). 0 - без лимита. "
                 "Видео длиннее лимита не скачивается вообще (дорого качать/сжимать и рискует "
                 "упереться в лимит Telegram на размер файла).",
                 validator=loader.validators.Integer(minimum=0),
@@ -3286,7 +4787,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
 
     @loader.command()
     async def sblock(self, message):
-        """Настройки SponsorBlock — что вырезать из видео при скачивании"""
+        """Настройки SponsorBlock - что вырезать из видео при скачивании"""
         await self.inline.form(
             text=self._sb_main_text(),
             message=message,
@@ -3348,10 +4849,6 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
         await call.edit(self._sb_main_text(), reply_markup=self._sb_main_markup())
 
     async def _saveasbot_fallback(self, call, link, chat_id, reply_to_id, audio_only=False):
-        """Крайний случай: сайт поддерживается (TikTok/Instagram/Pinterest — то, что и сам
-        @SaveAsBot умеет по его же /start), но скачать напрямую не вышло. Пересылаем ссылку
-        @SaveAsBot, забираем у него медиа и постим в чат сами — как будто скачали своими
-        силами, плюс подчищаем переписку с ботом, чтобы не копился мусор."""
         try:
             await call.edit(
                 f"{EMOJI_DOWNLOAD} " + self.config["downloading_text"].replace("{attempt}", "1").replace("{method}", "SaveAsBot").replace("{eta}", self.strings("eta_unknown")),
@@ -3425,6 +4922,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                 return
 
             downloaded_files = []
+            file_kinds = []
             is_photo = []
             for m in media_messages:
                 try:
@@ -3432,6 +4930,12 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                     if path:
                         downloaded_files.append(path)
                         is_photo.append(bool(getattr(m, "photo", None)))
+                        if getattr(m, "photo", None) or getattr(m, "video", None) or getattr(m, "gif", None):
+                            file_kinds.append("visual")
+                        elif getattr(m, "audio", None) or getattr(m, "voice", None):
+                            file_kinds.append("audio")
+                        else:
+                            file_kinds.append("other")
                 except Exception:
                     continue
 
@@ -3446,14 +4950,21 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                     pass
                 return
 
+            visual_files = [p for p, k in zip(downloaded_files, file_kinds) if k == "visual"]
+            audio_files = [p for p, k in zip(downloaded_files, file_kinds) if k == "audio"]
+            other_files = [p for p, k in zip(downloaded_files, file_kinds) if k == "other"]
+            visual_is_photo = [ph for ph, k in zip(is_photo, file_kinds) if k == "visual"]
+
             if audio_only:
                 type_word = "Аудио"
-            elif len(downloaded_files) > 1:
+            elif len(visual_files) > 1:
                 type_word = None
-            elif is_photo[0]:
-                type_word = "Фото"
+            elif len(visual_files) == 1:
+                type_word = "Фото" if visual_is_photo[0] else "Видео"
+            elif audio_files and not other_files:
+                type_word = "Аудио"
             else:
-                type_word = "Видео"
+                type_word = "Файл"
 
             site_icon = get_site_emoji_html(link)
             if type_word is None:
@@ -3475,17 +4986,40 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
 
             caption = header
             if title_hint:
-                safe_title = html_escaping.escape(html_escaping.unescape(title_hint)[:300])
+                safe_title = html_escaping.escape(shorten_title(title_hint))
                 caption += f"\n\n<code>{safe_title}</code>"
             if channel_hint and self.config["show_channel"]:
                 safe_channel = html_escaping.escape(html_escaping.unescape(channel_hint)[:200])
                 caption += f"\n\n{self.strings('default_channel').replace('{channel}', safe_channel)}"
 
+            async def send_group(files, group_caption):
+                chunks = [files[i:i + 10] for i in range(0, len(files), 10)]
+                caption_left = group_caption
+                for chunk in chunks:
+                    try:
+                        await client.send_file(
+                            chat_id, chunk, caption=caption_left, parse_mode="HTML", reply_to=reply_to_id,
+                        )
+                    except Exception as album_err:
+                        logger.warning(f"SaveAsBot: альбом не отправился ({type(album_err).__name__}), шлю по одному")
+                        for single_idx, single in enumerate(chunk):
+                            await client.send_file(
+                                chat_id, single,
+                                caption=(caption_left if single_idx == 0 else None),
+                                parse_mode="HTML", reply_to=reply_to_id,
+                            )
+                    caption_left = None
+
             try:
-                chunks = [downloaded_files[i:i + 10] for i in range(0, len(downloaded_files), 10)]
-                for idx, chunk in enumerate(chunks):
-                    chunk_caption = caption if idx == 0 else None
-                    await client.send_file(chat_id, chunk, caption=chunk_caption, parse_mode="HTML", reply_to=reply_to_id)
+                caption_pending = caption
+                if visual_files:
+                    await send_group(visual_files, caption_pending)
+                    caption_pending = None
+                for audio_path_item in audio_files:
+                    await send_group([audio_path_item], caption_pending)
+                    caption_pending = None
+                if other_files:
+                    await send_group(other_files, caption_pending)
             finally:
                 for f in downloaded_files:
                     try:
@@ -3609,7 +5143,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
 
     @loader.command()
     async def dlwl(self, message):
-        """Вкл/выкл автозагрузку ссылок. Без аргумента — этот чат, .dlwl <id/@username> — конкретный чат, .dlwl list — список"""
+        """Вкл/выкл автозагрузку ссылок. Без аргумента - этот чат, .dlwl <id/@username> - конкретный чат, .dlwl list - список"""
         args_raw = utils.get_args_raw(message).strip()
 
         if args_raw.lower() == "list":
@@ -3685,7 +5219,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
             return
 
         raw = (message.raw_text or "").strip()
-        if not raw or raw.lower().startswith(".dl"):
+        if not raw or re.match(r"^[^\w\s]{1,2}dl", raw, re.IGNORECASE):
             return
 
         whitelist = self.config["whitelist"]
@@ -3704,10 +5238,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
     def _unregister_active_job(self, job_id):
         self._active_jobs.pop(job_id, None)
 
-    async def _download_playlist(self, message, link, audio_only, cookies, proxy, deno, answer_target, reply, status_msg, cancel_event):
-        """Плейлист по флагу -p: качаем все ролики по одному, каждый — отдельным сообщением.
-        Возвращает True, если это реально плейлист (обработан целиком или с пропуском
-        упавших роликов), False — если плейлиста нет и вызывающий идёт обычным путём."""
+    async def _download_playlist(self, message, link, audio_only, cookies, proxy, deno, answer_target, reply, status_msg, cancel_event, reply_to=None):
         entries = await probe_playlist_entries(link, cookies_text=cookies, proxy=proxy)
         if not entries or len(entries) < 2:
             return False
@@ -3758,17 +5289,20 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
 
                 try:
                     caption_head = convert_markdown_to_html(self.config["response_text"], entry_url)
-                    caption_head = caption_head.replace("{title}", entry_title or "").replace("{quality}", "")
+                    caption_head = caption_head.replace("{title}", html_escaping.escape(shorten_title(entry_title))).replace("{quality}", "")
                     caption = f"{get_site_emoji_html(entry_url)} {caption_head}\n\n<code>{idx}/{total}</code>"
+                    reply_kwargs = {"reply_to": reply_to} if reply_to is not None else {}
                     try:
-                        await utils.answer_file(
+                        await answer_file_safe(
                             answer_target, media_path, caption=caption, parse_mode="HTML", silent=True,
+                            **reply_kwargs,
                         )
                     except TypeError as silent_err:
                         if "silent" not in str(silent_err):
                             raise
-                        await utils.answer_file(
+                        await answer_file_safe(
                             answer_target, media_path, caption=caption, parse_mode="HTML",
+                            **reply_kwargs,
                         )
                 except Exception as send_err:
                     logger.warning(f"Playlist entry {idx}/{total} send failed: {send_err}")
@@ -3786,7 +5320,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
 
     @loader.command(alias="dlv")
     async def dlvideo(self, message):
-        """Скачать видео/аудио по ссылке. -a аудио, -s/-e начало/конец отрезка, -p плейлист (до 30 роликов)"""
+        """Скачать видео/аудио по ссылке. -a аудио, -s/-e начало/конец отрезка, -p плейлист (до 30 роликов). Ответом на видео без ссылки - сжимает это видео"""
         await self._dlvideo_impl(message, force_translate=False)
 
     @loader.command()
@@ -3796,14 +5330,24 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
 
     @loader.command()
     async def dlstop(self, message):
-        """Остановить ВСЕ активные загрузки — и идущие, и стоящие в очереди, сразу во всех чатах"""
-        targets = list(self._active_jobs.values())
+        """Остановить загрузки: в этом чате, а если тут их нет - все текущие во всех чатах"""
+        chat_id = message.chat_id
+        local_jobs = [job for job in self._active_jobs.values() if job.get("chat_id") == chat_id]
+        local_queued = self._download_queue.cancel_all(chat_id)
+        scope = "chat"
+        if local_jobs or local_queued:
+            targets = local_jobs
+            queued_removed = local_queued
+        else:
+            scope = "all"
+            targets = list(self._active_jobs.values())
+            queued_removed = self._download_queue.cancel_all()
+
         for job in targets:
             ev = job.get("cancel_event")
             if ev:
                 ev.set()
 
-        queued_removed = self._download_queue.cancel_all()
         for entry in queued_removed:
             try:
                 await entry["status_msg"].edit(self.strings("cancelled"))
@@ -3814,7 +5358,188 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
         if total == 0:
             await utils.answer(message, self.strings("nothing_to_cancel"))
             return
-        await utils.answer(message, self.strings("cancelled_ok").replace("{count}", str(total)))
+        key = "cancelled_ok_chat" if scope == "chat" else "cancelled_ok_all"
+        await utils.answer(message, self.strings(key).replace("{count}", str(total)))
+
+    async def _compress_replied_video(self, message, reply):
+        status_msg = await self._open_status(message, self.strings("reply_compress_downloading"), False)
+        job_id = f"{message.chat_id}:{message.id}:compress"
+        cancel_event = threading.Event()
+        self._register_active_job(job_id, cancel_event, message.chat_id)
+        pending = self.get("active_downloads", {})
+        prior_attempts = pending.get(job_id, {}).get("attempts")
+        if prior_attempts is None:
+            prior_attempts = self._attempt_carry.pop((message.chat_id, message.id), 0)
+        pending[job_id] = {
+            "kind": "compress",
+            "chat_id": message.chat_id,
+            "message_id": message.id,
+            "status_msg_id": status_msg.id,
+            "reply_to_id": reply.id,
+            "topic_id": message_topic_id(message),
+            "own": True,
+            "attempts": prior_attempts,
+            "ts": time.time(),
+        }
+        self.set("active_downloads", pending)
+        source_path = None
+        result_path = None
+        queue_entry = None
+        try:
+            try:
+                queue_entry = await self._download_queue.acquire(
+                    status_msg, message,
+                    lambda position: self.strings("queue_waiting").replace("{position}", str(position)),
+                )
+            except QueueCancelled:
+                try:
+                    await status_msg.edit(self.strings("cancelled"))
+                except Exception:
+                    pass
+                return
+
+            await status_edit(status_msg, self.strings("reply_compress_downloading"))
+            source_path = await self._client.download_media(reply, file=utils.get_base_dir())
+            if cancel_event.is_set():
+                raise DownloadCancelled()
+            if not source_path or not os.path.isfile(source_path):
+                raise Exception(self.strings("done_fallback"))
+            original_size = os.path.getsize(source_path)
+
+            duration = getattr(getattr(reply, "file", None), "duration", None)
+            original_width = getattr(getattr(reply, "file", None), "width", None)
+            original_height = getattr(getattr(reply, "file", None), "height", None)
+            tier = "light" if duration and duration <= QUALITY_LIGHT_VIDEO_SECONDS else "medium"
+            show_eta = bool(duration and duration > QUALITY_LIGHT_VIDEO_SECONDS)
+            await status_edit(status_msg, self.strings("reply_compress_working"))
+
+            eta_state = {"value": None}
+            reply_trend = EtaTrend()
+
+            async def on_compress_eta(eta_seconds):
+                if not show_eta:
+                    return
+                trusted = reply_trend.feed(eta_seconds)
+                if trusted is None:
+                    if eta_state["value"] is not None:
+                        eta_state["value"] = None
+                        await status_edit(status_msg, self.strings("reply_compress_working"))
+                    return
+                eta_text = format_seconds(max(0, int(trusted)))
+                if eta_state["value"] == eta_text:
+                    return
+                eta_state["value"] = eta_text
+                await status_edit(
+                    status_msg, self.strings("reply_compress_eta").replace("{eta}", eta_text),
+                    eta=trusted, plain=self.strings("reply_compress_working"),
+                )
+
+            hw_encoder = self.get("hw_encoder")
+            if hw_encoder not in MEDIUM_COMPRESS_ARGS:
+                hw_encoder = await probe_hw_encoder()
+                self.set("hw_encoder", hw_encoder)
+
+            compress_diag = {}
+            result_path = await compress_video(
+                source_path, hw_encoder, tier=tier, duration_hint=duration,
+                on_progress=on_compress_eta, cancel_event=cancel_event, diag=compress_diag,
+            )
+            if not result_path:
+                failure_reason = compress_diag.get("reason")
+                raise Exception(
+                    "не удалось сжать видео (ffmpeg)" + (f": {failure_reason}" if failure_reason else "")
+                )
+            source_path = None
+
+            if cancel_event.is_set():
+                raise DownloadCancelled()
+
+            new_size = os.path.getsize(result_path)
+            video_attributes = await probe_video_attributes(result_path)
+            caption = (
+                self.strings("reply_compress_done")
+                .replace("{before}", format_file_size(original_size))
+                .replace("{after}", format_file_size(new_size))
+            )
+            before_side = min(int(original_width or 0), int(original_height or 0))
+            after_side = min(int(getattr(video_attributes, "w", 0) or 0), int(getattr(video_attributes, "h", 0) or 0))
+            if before_side and after_side and before_side - after_side > 1:
+                caption = (
+                    self.strings("reply_compress_quality")
+                    .replace("{before}", str(before_side))
+                    .replace("{after}", str(after_side))
+                    + "\n" + caption
+                )
+            send_kwargs = {"reply_to": reply, "supports_streaming": True, "silent": True, "parse_mode": "HTML"}
+            if video_attributes:
+                send_kwargs["attributes"] = [video_attributes]
+            await answer_file_safe(status_msg, result_path, caption=caption, **send_kwargs)
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+        except DownloadCancelled:
+            try:
+                await status_msg.edit(self.strings("cancelled"))
+            except Exception:
+                pass
+        except Exception as compress_err:
+            logger.warning(f"Сжатие видео из реплая не удалось: {type(compress_err).__name__}: {compress_err}")
+            try:
+                await answer_status(
+                    status_msg,
+                    f"{EMOJI_WARN} " + self.config["error_text"].replace("{error}", clean_error_text(compress_err)),
+                )
+            except Exception:
+                pass
+        finally:
+            if queue_entry is not None:
+                self._download_queue.release(queue_entry)
+            self._unregister_active_job(job_id)
+            try:
+                pending = self.get("active_downloads", {})
+                pending.pop(job_id, None)
+                self.set("active_downloads", pending)
+            except Exception:
+                pass
+            for leftover in (source_path, result_path):
+                if leftover:
+                    try:
+                        os.remove(leftover)
+                    except Exception:
+                        pass
+
+    async def _inline_status_allowed(self, message):
+        if getattr(message, "is_private", False):
+            return False
+        if not getattr(self.inline, "init_complete", False):
+            return False
+        if self._inline_blocked.get(message.chat_id, 0) > time.monotonic():
+            return False
+        try:
+            perms = await message.client.get_permissions(message.chat_id, "me")
+            if perms.is_admin or perms.is_creator:
+                return True
+            banned = getattr(getattr(perms, "participant", None), "banned_rights", None)
+            if banned is not None and getattr(banned, "send_inline", False):
+                return False
+            chat = await message.get_chat()
+            default_rights = getattr(chat, "default_banned_rights", None)
+            if default_rights is not None and getattr(default_rights, "send_inline", False):
+                return False
+        except Exception:
+            pass
+        return True
+
+    async def _open_status(self, message, text, quiet=False):
+        if quiet:
+            return _MutedStatus()
+        if await self._inline_status_allowed(message):
+            status = InlineStatus(self, message)
+            if await status.open(text):
+                return status
+            self._inline_blocked[message.chat_id] = time.monotonic() + INLINE_STATUS_BLOCK_SECONDS
+        return await utils.answer(message, text)
 
     async def _dlvideo_impl(self, message, force_translate=False, link_override=None, silent_errors=False, quiet=False, args_override=None):
         args_raw = args_override if args_override is not None else utils.get_args_raw(message)
@@ -3831,7 +5556,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
             link = find_video_link_in_message(reply)
 
         if not link and reply and audio_only and getattr(reply, "video", None):
-            status_msg = _MutedStatus() if quiet else await utils.answer(message, self.strings("extracting_audio"))
+            status_msg = await self._open_status(message, self.strings("extracting_audio"), quiet)
             video_path = None
             audio_path = None
             try:
@@ -3848,8 +5573,9 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                     DocumentAttributeFilename(f"{safe_title}.mp3"),
                     DocumentAttributeAudio(duration=0, performer=None, voice=False),
                 ]
-                await utils.answer_file(
-                    message, audio_path, caption=f"{EMOJI_NOTE} {safe_title}", parse_mode="HTML",
+                await answer_file_safe(
+                    status_msg if isinstance(status_msg, InlineStatus) else message,
+                    audio_path, caption=f"{EMOJI_NOTE} {safe_title}", parse_mode="HTML",
                     reply_to=reply, attributes=send_attributes,
                 )
                 try:
@@ -3870,17 +5596,29 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                             pass
             return
 
+        if not link and reply and not audio_only and not force_translate and getattr(reply, "video", None):
+            await self._compress_replied_video(message, reply)
+            return
+
         if not link:
             await utils.answer(message, self.strings["no_link"])
             return
 
         link = normalize_link(link)
 
+        resolved_google_link = await resolve_google_redirect(link)
+        if resolved_google_link:
+            link = resolved_google_link
+
         if is_audio_only_platform(link):
             audio_only = True
 
         if re.search(r"youtube\.com/post/", link.lower()):
             await utils.answer(message, self.strings("youtube_posts_unsupported"))
+            return
+
+        if "suno.com" in link.lower() or "usesuno.com" in link.lower():
+            await utils.answer(message, self.strings("suno_unsupported"))
             return
 
         is_short_form_by_url = (
@@ -3899,24 +5637,38 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
             end_time = None
 
         if audio_only:
-            status_msg = _MutedStatus() if quiet else await utils.answer(message, self.strings("downloading_audio"))
+            status_msg = await self._open_status(message, self.strings("downloading_audio"), quiet)
         elif is_short_form_by_url:
-            status_msg = _MutedStatus() if quiet else await utils.answer(message, f"{EMOJI_DOWNLOAD} " + self.strings("default_downloading_simple"))
+            status_msg = await self._open_status(message, f"{EMOJI_DOWNLOAD} " + self.strings("default_downloading_simple"), quiet)
         else:
-            status_msg = _MutedStatus() if quiet else await utils.answer(message, f"{EMOJI_DOWNLOAD} " + self.config["downloading_text"].replace("{attempt}", "1").replace("{method}", "...").replace("{eta}", self.strings("eta_unknown")))
+            status_msg = await self._open_status(message, f"{EMOJI_DOWNLOAD} " + self.config["downloading_text"].replace("{attempt}", "1").replace("{method}", "...").replace("{eta}", self.strings("eta_unknown")), quiet)
 
         answer_target = message if quiet else status_msg
 
+        inline_mode = isinstance(status_msg, InlineStatus)
+        if inline_mode and message.out:
+            send_reply = reply if reply else utils.get_topic(message)
+        else:
+            send_reply = reply or message
+        send_reply_id = getattr(send_reply, "id", send_reply)
+
         resume_job_id = f"{message.chat_id}:{message.id}"
         active_downloads = self.get("active_downloads", {})
+        prior_attempts = active_downloads.get(resume_job_id, {}).get("attempts")
+        if prior_attempts is None:
+            prior_attempts = self._attempt_carry.pop((message.chat_id, message.id), 0)
         active_downloads[resume_job_id] = {
+            "kind": "download",
             "chat_id": message.chat_id,
             "message_id": message.id,
             "force_translate": force_translate,
             "status_msg_id": status_msg.id,
             "link": link,
             "args_raw": args_raw,
-            "attempts": active_downloads.get(resume_job_id, {}).get("attempts", 0),
+            "own": bool(message.out),
+            "reply_to_id": getattr(reply, "id", None),
+            "topic_id": message_topic_id(message),
+            "attempts": prior_attempts,
             "ts": time.time(),
         }
         self.set("active_downloads", active_downloads)
@@ -3935,6 +5687,8 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
         yandex_album_id = extract_yandex_album_id(link)
         yandex_playlist = extract_yandex_playlist(link)
         yandex_playlist_uuid = extract_yandex_playlist_uuid(link)
+        spotify_ref = extract_spotify_ref(link)
+        spotify_tracks = {}
         deno = self.get("deno_source") if self.get("deno_source") not in ["install_failed", None] else None
         max_attempts = MAX_DOWNLOAD_ATTEMPTS
 
@@ -3961,27 +5715,41 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                 f"{EMOJI_CLOCK} <code>{eta}</code>"
             )
 
+        eta_trend = EtaTrend()
+
         async def update_status(attempt, method_name):
             progress["attempt"] = attempt
             progress["method"] = method_name
             progress["eta"] = self.strings("eta_unknown")
+            eta_trend.reset()
             if not audio_only:
                 try:
                     await status_msg.edit(render_downloading_text())
                 except Exception:
                     pass
 
+        simple_download_text = f"{EMOJI_DOWNLOAD} " + self.strings("default_downloading_simple")
+
         async def update_eta(eta_seconds):
             if audio_only or progress.get("short_form"):
                 return
             if eta_seconds is None or eta_seconds < 3:
                 return
-            eta_text = format_seconds(max(0, int(eta_seconds)))
+            trusted = eta_trend.feed(eta_seconds)
+            if trusted is None:
+                if progress["eta"] != self.strings("eta_unknown"):
+                    progress["eta"] = self.strings("eta_unknown")
+                    try:
+                        await status_edit(status_msg, render_downloading_text())
+                    except Exception:
+                        pass
+                return
+            eta_text = format_seconds(max(0, int(trusted)))
             if progress["eta"] == eta_text:
                 return
             progress["eta"] = eta_text
             try:
-                await status_msg.edit(render_downloading_text())
+                await status_edit(status_msg, render_downloading_text(), eta=trusted, plain=simple_download_text)
             except Exception:
                 pass
 
@@ -4023,6 +5791,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                     handled = await self._download_playlist(
                         message, link, audio_only, cookies, proxy, deno,
                         answer_target, reply, status_msg, cancel_event,
+                        reply_to=(send_reply if inline_mode else None),
                     )
                 except DownloadCancelled:
                     raise
@@ -4044,28 +5813,27 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
 
                 async def send_album_fallback(files, cap):
                     try:
-                        await utils.answer_file(
+                        await answer_file_safe(
                             answer_target, files, caption=cap, parse_mode="HTML",
-                            reply_to=reply or message, silent=True,
+                            reply_to=send_reply, silent=True,
                         )
                     except TypeError as silent_err:
                         if "silent" not in str(silent_err):
                             raise
-                        await utils.answer_file(
+                        await answer_file_safe(
                             answer_target, files, caption=cap, parse_mode="HTML",
-                            reply_to=reply or message,
+                            reply_to=send_reply,
                         )
 
                 try:
                     caption = convert_markdown_to_html(self.config["response_text"], link)
-                    caption = caption.replace("{title}", title or "").replace("{quality}", "")
+                    caption = caption.replace("{title}", html_escaping.escape(shorten_title(title))).replace("{quality}", "")
                     caption = f"{get_site_emoji_html(link)} {caption}"
                     if self.config["show_channel"] and channel:
                         channel_text = self.strings("default_channel").replace("{channel}", channel)
                         caption += f"\n\n{channel_text}"
 
-                    reply_target = reply or message
-                    reply_to_id = reply_target.id if reply_target else None
+                    reply_to_id = send_reply_id
                     slideshow_caption = None if audio_path else caption
 
                     try:
@@ -4123,16 +5891,16 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                     for idx, chunk in enumerate(chunks):
                         chunk_caption = caption if idx == 0 else None
                         try:
-                            await utils.answer_file(
+                            await answer_file_safe(
                                 answer_target, chunk, caption=chunk_caption, parse_mode="HTML",
-                                reply_to=reply or message, silent=True,
+                                reply_to=send_reply, silent=True,
                             )
                         except TypeError as silent_err:
                             if "silent" not in str(silent_err):
                                 raise
-                            await utils.answer_file(
+                            await answer_file_safe(
                                 answer_target, chunk, caption=chunk_caption, parse_mode="HTML",
-                                reply_to=reply or message,
+                                reply_to=send_reply,
                             )
 
                     try:
@@ -4148,13 +5916,21 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
 
                 return
 
-            if yandex_track_id or yandex_album_id or yandex_playlist or yandex_playlist_uuid:
+            if yandex_track_id or yandex_album_id or yandex_playlist or yandex_playlist_uuid or spotify_ref:
                 try:
                     collection_title = None
                     collection_artists = ""
                     collection_cover = None
                     track_ids = []
-                    if yandex_track_id:
+                    if spotify_ref:
+                        spotify_data = await fetch_spotify_collection(spotify_ref[0], spotify_ref[1], proxy=proxy)
+                        spotify_tracks = {item["id"]: item for item in spotify_data["tracks"]}
+                        track_ids = [item["id"] for item in spotify_data["tracks"]]
+                        if spotify_ref[0] != "track":
+                            collection_title = spotify_data["title"]
+                            collection_artists = spotify_data["artists"]
+                            collection_cover = spotify_data.get("cover_bytes")
+                    elif yandex_track_id:
                         track_ids = [yandex_track_id]
                     elif yandex_album_id:
                         collection_title, collection_artists, track_ids, collection_cover = await fetch_yandex_album_tracks(
@@ -4182,19 +5958,50 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                                 elapsed = time.monotonic() - t0
                                 if idx > 1 and elapsed > 0:
                                     per = elapsed / (idx - 1)
-                                    eta_left = format_seconds(max(0, int(per * (total_n - idx + 1))))
+                                    eta_seconds_left = max(0, int(per * (total_n - idx + 1)))
+                                    eta_left = format_seconds(eta_seconds_left)
                                 else:
+                                    eta_seconds_left = None
                                     eta_left = self.strings("eta_unknown")
                                 try:
-                                    await status_msg.edit(
+                                    await status_edit(
+                                        status_msg,
                                         f"{EMOJI_NOTE} <b>Скачиваю {idx}/{total_n}</b>\n"
                                         f"{EMOJI_CLOCK} <code>{eta_left}</code>\n"
-                                        f"<code>{html_escaping.escape(collection_title or tid)}</code>"
+                                        f"<code>{html_escaping.escape(collection_title or tid)}</code>",
+                                        eta=eta_seconds_left,
+                                        plain=(
+                                            f"{EMOJI_NOTE} <b>Скачиваю {idx}/{total_n}</b>\n"
+                                            f"<code>{html_escaping.escape(collection_title or tid)}</code>"
+                                        ),
                                     )
                                 except Exception:
                                     pass
 
-                            if yandex_track_id:
+                            sp_note = None
+                            if spotify_ref:
+                                sp_track = spotify_tracks[tid]
+
+                                async def spotify_stage(provider_name, sp_track=sp_track, idx=idx):
+                                    stage_prefix = f"{idx}/{total_n} " if total_n > 1 else ""
+                                    await status_edit(
+                                        status_msg,
+                                        f"{EMOJI_NOTE} <b>Spotify:</b> {stage_prefix}ищу «{html_escaping.escape(sp_track['title'])}» "
+                                        f"- {html_escaping.escape(provider_name)}",
+                                    )
+
+                                sp_result = await download_spotify_track_with_fallbacks(
+                                    sp_track, utils.get_base_dir(), cookies_text=cookies, proxy=proxy,
+                                    deno_path=deno, prefer_flac=raw_quality, cancel_event=cancel_event,
+                                    on_stage=spotify_stage,
+                                )
+                                ym_path = sp_result["path"]
+                                ym_title = sp_result["title"]
+                                ym_artist = sp_result["artist"]
+                                ym_duration = sp_result["duration"]
+                                ym_cover_bytes = spotify_data.get("cover_bytes") if total_n == 1 else None
+                                sp_note = sp_result.get("note")
+                            elif yandex_track_id:
                                 (ym_path, ym_title, ym_artist, ym_album, ym_duration,
                                  ym_cover_bytes, ym_meta_debug) = await download_yandex_music_track(
                                     link, utils.get_base_dir(), cookies_text=cookies, prefer_flac=raw_quality
@@ -4213,6 +6020,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                                 "track_cover_bytes": ym_cover_bytes if total_n == 1 else None,
                                 "flac": bool(ym_path) and ym_path.lower().endswith(".flac"),
                                 "ext": (os.path.splitext(ym_path)[1].lstrip(".") or "mp3"),
+                                "note": sp_note,
                             })
                         except DownloadCancelled:
                             for item in downloaded:
@@ -4251,7 +6059,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                     if len(downloaded) == 1:
                         item = downloaded[0]
                         info_line = (
-                            f"{item['title']} — {item['artist']}"
+                            f"{item['title']} - {item['artist']}"
                             if item['artist'] and item['artist'] != "Unknown Artist" else item['title']
                         )
                         if item["flac"]:
@@ -4266,6 +6074,8 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                             caption = f"{get_site_emoji_html(link)} {caption_head}\n\n{info_line}"
                         if item["duration"]:
                             caption += f"\n{EMOJI_CLOCK} {format_seconds(item['duration'])}"
+                        if item.get("note"):
+                            caption += f"\n\n{html_escaping.escape(item['note'])}"
                         safe_name = sanitize_media_filename(item["title"])
                         audio_attributes = [
                             DocumentAttributeFilename(f"{safe_name}.{item['ext']}"),
@@ -4285,17 +6095,17 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                             async with aiofiles.open(thumb_path, "wb") as cf:
                                 await cf.write(cover_bytes)
                         send_kwargs = dict(
-                            caption=caption, parse_mode="HTML", reply_to=reply or message,
+                            caption=caption, parse_mode="HTML", reply_to=send_reply,
                             attributes=audio_attributes,
                         )
                         if thumb_path:
                             send_kwargs["thumb"] = thumb_path
                         try:
-                            await utils.answer_file(answer_target, item["path"], silent=True, **send_kwargs)
+                            await answer_file_safe(answer_target, item["path"], silent=True, **send_kwargs)
                         except TypeError as silent_err:
                             if "silent" not in str(silent_err):
                                 raise
-                            await utils.answer_file(answer_target, item["path"], **send_kwargs)
+                            await answer_file_safe(answer_target, item["path"], **send_kwargs)
                         if thumb_path and thumb_path != coll_cover_path:
                             try:
                                 os.remove(thumb_path)
@@ -4313,7 +6123,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                                 if it.get("artist") and it["artist"] != "Unknown Artist"
                             )
                             arts = html_escaping.escape(c.most_common(1)[0][0]) if c else ""
-                        info_line = f"{coll} — {arts}" if arts else coll
+                        info_line = f"{coll} - {arts}" if arts else coll
                         group_caption = (
                             f'{get_site_emoji_html(link)} <a href="{safe_link_attr}"><b>Плейлист</b></a>. {n} {word}\n\n'
                             f'{info_line}'
@@ -4351,7 +6161,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                         ]
                         album_items[-1]["caption"] = group_caption
 
-                        reply_id = (reply or message).id
+                        reply_id = send_reply_id
                         chunks = [album_items[i:i + 10] for i in range(0, len(album_items), 10)]
 
                         sent_so_far = 0
@@ -4395,17 +6205,18 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                     except Exception:
                         pass
                 except Exception as ym_err:
-                    logger.warning(f"Yandex Music download failed: {ym_err}")
+                    service_label = "Spotify" if spotify_ref else "Яндекс.Музыка"
+                    logger.warning(f"{service_label} download failed: {ym_err}")
                     detail = clean_error_text(ym_err, cookies_text=cookies, proxy=proxy)
                     low = detail.lower()
-                    if any(x in low for x in ("куки", "cookie", "session_id", "нужны куки", "авторизац")):
+                    if not spotify_ref and any(x in low for x in ("куки", "cookie", "session_id", "нужны куки", "авторизац")):
                         error_msg = cookies_error_message(
                             "Яндекс.Музыки", "music.yandex.ru/robots.txt", detail,
                         )
                     else:
-                        error_msg = f"{EMOJI_WARN} <b>Яндекс.Музыка:</b>\n\n<code>{html_escaping.escape(detail)}</code>"
+                        error_msg = f"{EMOJI_WARN} <b>{service_label}:</b>\n\n<code>{html_escaping.escape(detail)}</code>"
                     try:
-                        await utils.answer(answer_target, error_msg)
+                        await answer_status(answer_target, error_msg)
                     except Exception:
                         pass
                 return
@@ -4476,9 +6287,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                                     os.remove(media)
                                 except Exception:
                                     pass
-                                last_err = Exception("Скачался файл без видеодорожки (только звук) — пробую ещё раз")
-                                media = None
-                                continue
+                                raise IncompleteMediaError("video", attempts=1)
                             break
                         media = None
                         continue
@@ -4574,11 +6383,11 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                                 os.remove(media)
                             except Exception:
                                 pass
-                            last_err = Exception("Скачался файл без видеодорожки (только звук) — пробую ещё раз")
-                            media = None
-                            continue
+                            raise IncompleteMediaError("video", attempts=1)
                         break
                     media = None
+                    if last_err is not None and isinstance(last_err, IncompleteMediaError):
+                        raise last_err
                 if media:
                     break
 
@@ -4590,13 +6399,24 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                 or (quality_mode == "standard" and not is_short_form_content and not audio_only)
             ):
                 try:
+                    compress_trend = EtaTrend()
+
                     async def update_compress_eta(eta_seconds):
-                        eta_text = format_seconds(max(0, int(eta_seconds)))
+                        trusted = compress_trend.feed(eta_seconds)
+                        if trusted is None:
+                            if progress["eta"] != self.strings("eta_unknown"):
+                                progress["eta"] = self.strings("eta_unknown")
+                                try:
+                                    await status_edit(status_msg, render_downloading_text())
+                                except Exception:
+                                    pass
+                            return
+                        eta_text = format_seconds(max(0, int(trusted)))
                         if progress["eta"] == eta_text:
                             return
                         progress["eta"] = eta_text
                         try:
-                            await status_msg.edit(render_downloading_text())
+                            await status_edit(status_msg, render_downloading_text(), eta=trusted, plain=simple_download_text)
                         except Exception:
                             pass
 
@@ -4668,8 +6488,11 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                                     return
                                 vo_eta_state["value"] = eta_text
                                 try:
-                                    await status_msg.edit(
-                                        self.strings("vo_translating").replace("{eta}", eta_text)
+                                    await status_edit(
+                                        status_msg,
+                                        self.strings("vo_translating").replace("{eta}", eta_text),
+                                        eta=eta_seconds,
+                                        plain=self.strings("vo_translating_simple"),
                                     )
                                 except Exception:
                                     pass
@@ -4677,6 +6500,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                             audio_url, _ = await get_translated_audio(
                                 link, response_lang=vo_lang,
                                 on_progress=(None if is_short_vo else update_vo_eta),
+                                hint_lang=source_lang_norm,
                             )
                             media = await mux_translated_audio(media, audio_url, orig_volume_percent=self.config["vo_orig_volume"], clip_start=start_time)
                             translation_marker = f"{EMOJI_GLOBE} {lang_display(source_lang)} ➔ {lang_display(vo_lang)}\n"
@@ -4686,6 +6510,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                             vo_err = e
                             if vo_attempt < vo_attempts:
                                 logger.warning(f"VOT translation failed (attempt {vo_attempt}/{vo_attempts}), retrying: {e}")
+                                await asyncio.sleep(6)
                                 continue
 
                     if vo_err is not None:
@@ -4696,7 +6521,8 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                             else:
                                 vo_error_text = self.strings("vo_failed").replace("{error}", clean_error_text(vo_err))
                             await message.client.send_message(
-                                message.chat_id, vo_error_text, parse_mode="HTML", reply_to=message.id,
+                                message.chat_id, vo_error_text, parse_mode="HTML",
+                                reply_to=(send_reply_id if inline_mode else message.id),
                             )
                         except Exception:
                             pass
@@ -4718,6 +6544,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                 title = clean_myinstants_title(title)
             elif "tenor.com" in link_lower:
                 title = clean_tenor_title(title)
+            caption_title = html_escaping.escape(shorten_title(title))
 
             quality_line = ""
             if not audio_only and quality_info and quality_info.get('height'):
@@ -4731,7 +6558,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                     caption_head = re.sub(r"<(\w+)>\s*</\1>\s*$", "", caption_head).rstrip()
                     caption = f"{get_site_emoji_html(link)} {caption_head}"
 
-                    info_line = f"{title} — {channel}" if (self.config["show_channel"] and channel) else (title or "")
+                    info_line = f"{caption_title} - {channel}" if (self.config["show_channel"] and channel) else caption_title
                     if info_line:
                         caption += f"\n\n{info_line}"
 
@@ -4747,7 +6574,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                         caption += f"\n{duration_line}"
                 else:
                     caption = convert_markdown_to_html(self.config["music_response_text"], link)
-                    caption = caption.replace("{title}", title or "").replace("{quality}", quality_line)
+                    caption = caption.replace("{title}", caption_title).replace("{quality}", quality_line)
                     caption = f"{EMOJI_NOTE} {caption}"
             else:
                 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic")
@@ -4757,7 +6584,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                 if self.config["show_link"]:
                     caption_template = self.config["response_text"]
                     caption = convert_markdown_to_html(caption_template, link)
-                    caption = caption.replace("{title}", title or "")
+                    caption = caption.replace("{title}", caption_title)
                     caption = caption.replace("{quality}", quality_line)
                     if is_downloaded_gif:
                         for src_word, dst_word in (("Видео", "Гиф"), ("видео", "гиф"), ("ВИДЕО", "ГИФ")):
@@ -4782,7 +6609,7 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                         channel_text = self.strings("default_channel").replace("{channel}", channel)
                         caption += f"\n\n{channel_text}"
                 else:
-                    caption = (translation_marker + (title or self.strings("done_fallback"))) + clip_marker
+                    caption = (translation_marker + (caption_title or self.strings("done_fallback"))) + clip_marker
 
             send_attributes = None
             send_extra = {}
@@ -4803,12 +6630,12 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                         send_extra["thumb"] = cover_path
 
             try:
-                await utils.answer_file(
+                await answer_file_safe(
                     answer_target,
                     media,
                     caption=caption,
                     parse_mode="HTML",
-                    reply_to=reply or message,
+                    reply_to=send_reply,
                     silent=True,
                     force_document=raw_quality and not audio_only,
                     attributes=send_attributes,
@@ -4817,12 +6644,12 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
             except TypeError as silent_err:
                 if "silent" not in str(silent_err):
                     raise
-                await utils.answer_file(
+                await answer_file_safe(
                     answer_target,
                     media,
                     caption=caption,
                     parse_mode="HTML",
-                    reply_to=reply or message,
+                    reply_to=send_reply,
                     force_document=raw_quality and not audio_only,
                     attributes=send_attributes,
                     **send_extra,
@@ -4846,31 +6673,17 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
         except Exception as e:
             if silent_errors:
                 try:
-                    log_channel_id = self.get("log_channel_id")
-                    log_topic_id = self.get("log_topic_id")
-                    if not log_channel_id:
-                        log_channel_id = logging.getLogger().handlers[0].get_logid_by_client(message.client.tg_id)
-                        log_topic_id = None
-
                     chat_ref = await self._format_chat_ref(message.client, message.chat_id, entity=message.chat)
                     log_text = (
-                        f"{EMOJI_WARN} <b>YouTube-DLD: автозагрузка не смогла скачать ссылку</b>\n\n"
+                        f"{EMOJI_WARN} <b>YouTube-DLD: не удалось скачать ссылку при автозагрузке</b>\n\n"
                         f"Чат: {chat_ref}\n"
                         f"Ссылка: <code>{link}</code>\n\n"
                         f"<code>{clean_error_text(e)}</code>"
                     )
-                    try:
-                        await message.client.send_message(
-                            log_channel_id, log_text, parse_mode="HTML", reply_to=log_topic_id,
-                        )
-                    except Exception:
-                        self.set("log_topic_id", None)
-                        try:
-                            await message.client.send_message(log_channel_id, log_text, parse_mode="HTML")
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+                    if not await self._send_log_to_topic(message.client, log_text):
+                        logger.warning(f"YouTube-DLD: лог не отправлен, топик '{LOG_TOPIC_TITLE}' недоступен")
+                except Exception as log_err:
+                    logger.warning(f"YouTube-DLD: сбой при отправке лога: {log_err}")
                 try:
                     await status_msg.delete()
                 except Exception:
@@ -4883,9 +6696,13 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                 return
 
             error_str = str(e)
+            incomplete_media = isinstance(e, IncompleteMediaError)
             needs_cookies = ("sign in to confirm" in error_str.lower() or "confirm you" in error_str.lower()
                               or "login required" in error_str.lower())
             twitter_needs_cookies = is_twitter and "no video could be found" in error_str.lower()
+            tiktok_needs_cookies = is_tiktok and (
+                incomplete_media or "login" in error_str.lower() or "private" in error_str.lower()
+            )
             saveasbot_eligible = is_tiktok or is_instagram or is_pinterest
 
             if needs_cookies:
@@ -4896,36 +6713,40 @@ Full list of supported sites — <a href="https://github.com/yt-dlp/yt-dlp/blob/
                     )
                 else:
                     error_msg = (
-                        f"{EMOJI_CROSS} <b>Загрузка не удалась</b> (нужны куки).\n\n"
+                        f"{EMOJI_CROSS} <b>Не удалось скачать</b> (нужны куки).\n\n"
                         f"<code>{clean_error_text(instagram_carousel_err or e, cookies_text=cookies, proxy=proxy)}</code>"
                     )
             elif twitter_needs_cookies:
                 error_msg = cookies_error_message("Twitter/X", "x.com/robots.txt", clean_error_text(e, cookies_text=cookies, proxy=proxy))
+            elif tiktok_needs_cookies:
+                error_msg = cookies_error_message("TikTok", "tiktok.com/robots.txt", clean_error_text(e, cookies_text=cookies, proxy=proxy))
             else:
                 error_msg = f"{EMOJI_WARN} " + self.config["error_text"].replace("{error}", clean_error_text(e, cookies_text=cookies, proxy=proxy))
 
             if saveasbot_eligible and is_instagram:
-                reply_target = reply or message
                 await self._saveasbot_fallback(
-                    status_msg, link, message.chat_id,
-                    reply_target.id if reply_target else message.id, audio_only,
+                    status_msg, link, message.chat_id, send_reply_id, audio_only,
                 )
             elif saveasbot_eligible:
-                reply_target = reply or message
                 try:
-                    await self.inline.form(
+                    saveasbot_form = await self.inline.form(
                         text=error_msg,
                         message=message,
                         reply_markup=[[{
                             "text": "📥 Скачать через @SaveAsBot",
                             "callback": self._saveasbot_fallback,
-                            "args": (link, message.chat_id, reply_target.id if reply_target else message.id, audio_only),
+                            "args": (link, message.chat_id, send_reply_id, audio_only),
                         }]],
                     )
+                    if inline_mode:
+                        if saveasbot_form:
+                            await status_msg.delete()
+                        else:
+                            await answer_status(answer_target, error_msg)
                 except Exception:
-                    await utils.answer(answer_target, error_msg)
+                    await answer_status(answer_target, error_msg)
             else:
-                await utils.answer(answer_target, error_msg)
+                await answer_status(answer_target, error_msg)
             try:
                 if 'media' in locals():
                     os.remove(media)
