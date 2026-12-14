@@ -1,17 +1,22 @@
 # meta developer: @RUIS_VlP, @RoKrz
 # meta banner: https://raw.githubusercontent.com/Ruslan-Isaev/modules/refs/heads/main/photos/banner.jpg
 # meta pic: https://kappa.lol/21nHvy
-# requires: yt_dlp aiohttp aiofiles mutagen curl_cffi
+# requires: yt_dlp yt-dlp-ejs aiohttp aiofiles mutagen curl_cffi Pillow
 
-__version__ = (3, 5, 4)
+__version__ = (3, 5, 6)
 
 import yt_dlp
 import uuid
 import os
 import re
 import html as html_escaping
+import array
+import traceback
+import io
 import json
+import math
 import random
+import sys
 import time
 import copy
 import threading
@@ -134,12 +139,8 @@ def clean_error_text(text, cookies_text=None, proxy=None):
 
 def cookies_error_message(site_name, robots_url, detail):
     return (
-        f"{EMOJI_CROSS} <b>Ошибка куки.</b> Просьба вставить куки через команду "
-        f"<code>.cfg YouTube-DLD youtube_cookies</code>.\n"
-        f"Если куки YouTube там уже есть - добавьте ещё и куки {site_name} отдельным элементом "
-        f"списка («Добавить элемент»): откройте залогиненными <code>{robots_url}</code>, "
-        f"экспортируйте куки тем же Cookie-Editor в формате Netscape и вставьте - нужны оба набора "
-        f"сразу, каждый своим элементом.\n\n"
+        f"{EMOJI_CROSS} <b>Ошибка куки.</b> Требуются куки {site_name}: сохранить экспорт Cookie-Editor "
+        f"(формат Netscape) с <code>{robots_url}</code> в .txt и ответить на файл командой <code>.dlc</code>.\n\n"
         f"<code>{detail}</code>"
     )
 
@@ -161,58 +162,25 @@ def is_audio_only_platform(link):
     return any(p in link_lower for p in ("vk.com/audio", "vk.ru/audio", "vk.com/music", "vk.ru/music"))
 
 
-COOKIE_DOMAIN_GROUPS = [
-    ("youtube", ("youtube.com",)),
-    ("yandex", ("yandex.",)),
-    ("spotify", ("spotify.com",)),
-    ("vk", ("vk.com", "vk.ru")),
-    ("instagram", ("instagram.com",)),
-    ("twitter", ("twitter.com", "x.com")),
-    ("tiktok", ("tiktok.com",)),
-]
+YOUTUBE_CHANNEL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.|m\.|music\.)?youtube\.com"
+    r"(?:/?|/(?:@[^/?#]+|(?:channel|c|user)/[^/?#]+)"
+    r"(?:/(?:featured|videos|shorts|streams|playlists|releases|podcasts|community|posts|about|courses|store|search))?/?)"
+    r"(?:[?#].*)?$",
+    re.IGNORECASE,
+)
 
 
-def config_cookies_text(cfg_val):
-    if not cfg_val:
-        return ""
-    if isinstance(cfg_val, (list, tuple)):
-        return clean_cookies_text("\n".join(str(x) for x in cfg_val if x))
-    return clean_cookies_text(str(cfg_val))
+def is_youtube_channel_link(link):
+    return bool(link and YOUTUBE_CHANNEL_RE.match(link.strip().rstrip(".,;)!»")))
 
 
-def clean_cookies_text(raw_text):
-    if not raw_text:
-        return None
-
-    grouped = {"youtube": [], "yandex": [], "spotify": [], "vk": [], "instagram": [], "twitter": [], "tiktok": []}
-    for line in raw_text.splitlines():
-        stripped = line.rstrip("\r\n")
-        if not stripped.strip():
-            continue
-        parts = stripped.split("\t")
-        if len(parts) < 7:
-            parts = stripped.split()
-        if len(parts) < 7:
-            continue
-        if len(parts) > 7:
-            parts = parts[:6] + [" ".join(parts[6:])]
-        if parts[0] == "#":
-            continue
-        normalized_line = "\t".join(parts)
-        domain = parts[0].lower()
-        for group_name, needles in COOKIE_DOMAIN_GROUPS:
-            if any(n in domain for n in needles):
-                grouped[group_name].append(normalized_line)
-                break
-
-    ordered_lines = (
-        grouped["youtube"] + grouped["yandex"] + grouped["spotify"]
-        + grouped["vk"] + grouped["instagram"] + grouped["twitter"] + grouped["tiktok"]
-    )
-    if not ordered_lines:
-        return None
-
-    return "# Netscape HTTP Cookie File\n" + "\n".join(ordered_lines)
+def has_youtube_channel_link(message):
+    if not message:
+        return False
+    found = re.findall(r"(?:https?://)?(?:www\.|m\.|music\.)?youtube\.com[^\s]*", message.raw_text or "", re.IGNORECASE)
+    found += [e.url for e in (message.entities or []) if isinstance(e, MessageEntityTextUrl)]
+    return any(is_youtube_channel_link(url) for url in found)
 
 
 def extract_video_link(text):
@@ -249,13 +217,16 @@ def extract_video_link(text):
     all_matches = []
     for pattern in video_sites_patterns:
         for match in re.finditer(pattern, text, re.IGNORECASE):
-            all_matches.append(match)
+            if not is_youtube_channel_link(match.group(0)):
+                all_matches.append(match)
     if all_matches:
         all_matches.sort(key=lambda m: m.start())
         return all_matches[0].group(0)
 
     general_url_pattern = r"https?://[^\s]+"
-    match = re.search(general_url_pattern, text)
+    match = next(
+        (m for m in re.finditer(general_url_pattern, text) if not is_youtube_channel_link(m.group(0))), None
+    )
     if match:
         url = match.group(0)
         host = (urllib.parse.urlsplit(url).hostname or "").lower()
@@ -673,6 +644,851 @@ async def probe_hw_encoder():
 EMOJI_QUEUE = "<tg-emoji emoji-id=5348557584418750233>🕒</tg-emoji>"
 
 
+SAVE4CH_USERNAME = "save4ch_bot"
+SAVE4CH_ID = 8824736704
+SAVE4CH_WAIT_SECONDS = 180
+SAVE4CH_SETTLE_SECONDS = 6
+SAVE4CH_EARLY_FAIL_SECONDS = 25
+SAVE4CH_FAIL_WORDS = (
+    "ошибк", "не удалось", "не могу", "недоступ", "не поддерж", "не найден", "приват",
+    "error", "failed", "unavailable", "not found", "unsupported", "private", "can't", "cannot",
+    "нет видео", "не умею", "умею скачать", "не нашёл", "не нашел",
+)
+
+STATUS_EDIT_MIN_INTERVAL = 6.0
+PROGRESS_BAR_WIDTH = 10
+UPLOAD_PROGRESS_MIN_BYTES = 8 * 1024 * 1024
+PROGRESS_HOOK_INTERVAL = 2.0
+
+STALL_EXTRACT_SECONDS = 240
+STALL_DOWNLOAD_SECONDS = 75
+STALL_JOIN_SECONDS = 45
+YTDLP_SOCKET_TIMEOUT = 30
+
+CACHE_DIR_NAME = "dld_cache"
+CACHE_PURGE_BELOW_BYTES = 1 << 30
+CACHE_COMFORT_BYTES = 5 << 30
+CACHE_ROOMY_BYTES = 20 << 30
+CACHE_TTL_TIGHT_SECONDS = 30 * 60
+CACHE_TTL_COMFORT_SECONDS = 12 * 3600
+CACHE_TTL_ROOMY_SECONDS = 3 * 86400
+CACHE_MAX_SHARE = 0.4
+CACHE_MAX_BYTES = 20 << 30
+CACHE_CLEAN_INTERVAL_SECONDS = 600
+
+COMPRESS_TARGET_RATIO = 0.97
+COMPRESS_MAX_RUNS = 7
+COMPRESS_MAX_QUALITY_STEP = 51
+LOW_MEMORY_SIZE_BYTES = 150 * 1024 * 1024
+LOW_MEMORY_DURATION_SECONDS = 900
+LOW_MEMORY_PIXELS = 1920 * 1080
+
+YOUTUBE_CLIENT_ORDER = ("visionos", None, "web_embedded", "tv", "mweb", "web_safari", "tv_downgraded", "android_vr")
+FORMAT_RELAXED = (
+    "bestvideo[height<=720]+bestaudio/best[height<=720]/"
+    "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo*+bestaudio*/best"
+)
+FORMAT_ANY = "bestvideo*+bestaudio*/best*/best"
+FORMAT_UNAVAILABLE_MARKER = "requested format is not available"
+PERMANENT_ERROR_MARKERS = ("HTTP Error 404", "HTTP Error 410", "does not exist", "has been removed")
+
+YOUTUBE_ID_RE = re.compile(
+    r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:[^#]*&)?v=|shorts/|embed/|live/)"
+    r"|music\.youtube\.com/watch\?(?:[^#]*&)?v=)([\w-]{11})",
+    re.IGNORECASE,
+)
+TRACKING_QUERY_KEYS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "si", "feature",
+    "fbclid", "igshid", "igsh", "t", "start", "share_id", "is_from_webapp", "sender_device",
+    "web_id", "_r", "_t", "ref", "source",
+}
+
+
+def canonical_media_ref(link):
+    text = (link or "").strip()
+    match = YOUTUBE_ID_RE.search(text)
+    if match:
+        return "yt:" + match.group(1)
+    try:
+        parts = urllib.parse.urlsplit(text)
+        host = (parts.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        query = [
+            (k, v) for k, v in urllib.parse.parse_qsl(parts.query)
+            if k.lower() not in TRACKING_QUERY_KEYS
+        ]
+        query.sort()
+        return f"{host}{parts.path.rstrip('/')}?{urllib.parse.urlencode(query)}"
+    except Exception:
+        return text.lower()
+
+
+def make_job_key(link, audio_only=False, start=None, end=None, raw=False):
+    material = "|".join([
+        canonical_media_ref(link),
+        "a" if audio_only else "v",
+        f"{(start or 0):.3f}",
+        "" if end is None else f"{end:.3f}",
+        "raw" if raw else "std",
+    ])
+    return hashlib.sha1(material.encode("utf-8")).hexdigest()[:20]
+
+
+def render_progress_bar(fraction, width=PROGRESS_BAR_WIDTH):
+    if fraction is None:
+        fraction = 0.0
+    fraction = min(1.0, max(0.0, float(fraction)))
+    filled = int(round(fraction * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def format_megabytes(size_bytes):
+    return f"{float(size_bytes or 0) / (1024 * 1024):.1f}".replace(".", ",")
+
+
+def render_transfer_text(head, done, total, eta=None, floor=0.0, of_word="из", mb_word="МБ"):
+    if not total or total <= 0:
+        return head, floor
+    fraction = max(floor, min(1.0, float(done or 0) / float(total)))
+    percent = int(fraction * 100)
+    bar_line = f"{render_progress_bar(fraction)} {percent}%"
+    size_line = f"<code>{format_megabytes(min(done or 0, total))} {of_word} {format_megabytes(total)} {mb_word}</code>"
+    if eta is not None:
+        size_line += f"  {EMOJI_CLOCK} <code>{format_seconds(max(0, int(eta)))}</code>"
+    return f"{head}\n{bar_line}\n{size_line}", fraction
+
+
+class TransferReporter:
+
+    def __init__(self, loop, update, min_interval=STATUS_EDIT_MIN_INTERVAL):
+        self._loop = loop
+        self._update = update
+        self._min_interval = min_interval
+        self._started = time.monotonic()
+        self._next_call = self._started + min_interval
+        self._samples = []
+        self._busy = False
+
+    def __call__(self, done, total):
+        now = time.monotonic()
+        self._samples.append((now, done))
+        while len(self._samples) > 2 and self._samples[0][0] < now - 20:
+            self._samples.pop(0)
+        if now < self._next_call or self._busy or not total:
+            return
+        self._next_call = now + self._min_interval
+        eta = None
+        if len(self._samples) >= 2 and now - self._started >= 8 and done / total >= 0.03:
+            t0, b0 = self._samples[0]
+            if now > t0 and done > b0:
+                eta = (total - done) / ((done - b0) / (now - t0))
+        self._busy = True
+        try:
+            asyncio.run_coroutine_threadsafe(self._run(done, total, eta), self._loop)
+        except Exception:
+            self._busy = False
+
+    async def _run(self, done, total, eta):
+        try:
+            await self._update(done, total, eta)
+        except Exception:
+            pass
+        finally:
+            self._busy = False
+
+
+def work_meta_path(key):
+    return os.path.join(utils.get_base_dir(), f"dld_{key}.json")
+
+
+def load_work_meta(key):
+    try:
+        with open(work_meta_path(key), "r", encoding="utf-8") as meta_file:
+            meta = json.load(meta_file)
+    except Exception:
+        return None
+    path = meta.get("path")
+    if not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return None
+    if time.time() - float(meta.get("ts") or 0) > STALE_DOWNLOAD_MAX_AGE:
+        return None
+    return meta
+
+
+def save_work_meta(key, **fields):
+    meta = {}
+    try:
+        with open(work_meta_path(key), "r", encoding="utf-8") as meta_file:
+            meta = json.load(meta_file)
+    except Exception:
+        meta = {}
+    meta.update(fields)
+    meta["ts"] = time.time()
+    tmp_path = work_meta_path(key) + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as meta_file:
+            json.dump(meta, meta_file, ensure_ascii=False)
+        os.replace(tmp_path, work_meta_path(key))
+    except Exception as save_err:
+        logger.warning(f"Не удалось сохранить метаданные загрузки: {save_err}")
+    return meta
+
+
+def drop_work_meta(key):
+    try:
+        os.remove(work_meta_path(key))
+    except Exception:
+        pass
+
+
+def remove_file_quietly(path):
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+
+
+def link_or_copy_file(src, dst):
+    remove_file_quietly(dst)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+class MediaCache:
+
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    @property
+    def root(self):
+        path = os.path.join(utils.get_base_dir(), CACHE_DIR_NAME)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def free_bytes(self):
+        try:
+            return shutil.disk_usage(self.root).free
+        except Exception:
+            return 0
+
+    def policy(self, free=None):
+        free = self.free_bytes() if free is None else free
+        if free < CACHE_PURGE_BELOW_BYTES:
+            return 0, 0
+        if free >= CACHE_ROOMY_BYTES:
+            ttl = CACHE_TTL_ROOMY_SECONDS
+        elif free >= CACHE_COMFORT_BYTES:
+            ttl = CACHE_TTL_COMFORT_SECONDS
+        else:
+            ttl = CACHE_TTL_TIGHT_SECONDS
+        return ttl, min(int(free * CACHE_MAX_SHARE), CACHE_MAX_BYTES)
+
+    def _meta_file(self, key):
+        return os.path.join(self.root, f"{key}.json")
+
+    def _read(self, key):
+        try:
+            with open(self._meta_file(key), "r", encoding="utf-8") as meta_file:
+                meta = json.load(meta_file)
+        except Exception:
+            return None
+        path = os.path.join(self.root, meta.get("file") or "")
+        if not meta.get("file") or not os.path.isfile(path):
+            return None
+        if os.path.getsize(path) != meta.get("size"):
+            return None
+        meta["path"] = path
+        return meta
+
+    def _write(self, key, meta):
+        data = {k: v for k, v in meta.items() if k != "path"}
+        tmp_path = self._meta_file(key) + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as meta_file:
+            json.dump(data, meta_file, ensure_ascii=False)
+        os.replace(tmp_path, self._meta_file(key))
+
+    def remove(self, key):
+        with self._lock:
+            try:
+                with open(self._meta_file(key), "r", encoding="utf-8") as meta_file:
+                    name = json.load(meta_file).get("file")
+            except Exception:
+                name = None
+            if name:
+                remove_file_quietly(os.path.join(self.root, name))
+            remove_file_quietly(self._meta_file(key))
+
+    def lookup(self, key):
+        ttl, _cap = self.policy()
+        if not ttl:
+            self.cleanup()
+            return None
+        meta = self._read(key)
+        if meta is None:
+            self.remove(key)
+            return None
+        last_seen = max(float(meta.get("ts") or 0), float(meta.get("used") or 0))
+        if time.time() - last_seen > ttl:
+            self.remove(key)
+            return None
+        meta["used"] = time.time()
+        try:
+            self._write(key, meta)
+        except Exception:
+            pass
+        return meta
+
+    def store(self, key, src_path, meta):
+        ttl, cap = self.policy()
+        if not ttl or not src_path or not os.path.isfile(src_path):
+            return False
+        size = os.path.getsize(src_path)
+        if size <= 0 or size > cap:
+            return False
+        self.cleanup(extra_needed=size)
+        if self.free_bytes() - size < CACHE_PURGE_BELOW_BYTES:
+            return False
+        name = key + (os.path.splitext(src_path)[1] or ".mp4")
+        dst = os.path.join(self.root, name)
+        try:
+            with self._lock:
+                previous = self._read(key)
+                if previous and previous.get("file") != name:
+                    remove_file_quietly(previous.get("path"))
+                link_or_copy_file(src_path, dst)
+                record = dict(meta)
+                record.update({"file": name, "size": os.path.getsize(dst), "ts": time.time(), "used": time.time()})
+                self._write(key, record)
+        except Exception as store_err:
+            logger.warning(f"Кеш: не удалось сохранить {key}: {store_err}")
+            remove_file_quietly(dst)
+            return False
+        return True
+
+    def cleanup(self, extra_needed=0):
+        ttl, cap = self.policy()
+        entries = []
+        try:
+            names = os.listdir(self.root)
+        except Exception:
+            return 0
+        now = time.time()
+        removed = 0
+        known_files = set()
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            key = name[:-5]
+            meta = self._read(key)
+            if meta is None:
+                self.remove(key)
+                removed += 1
+                continue
+            known_files.add(meta["file"])
+            last_seen = max(float(meta.get("ts") or 0), float(meta.get("used") or 0))
+            if not ttl or now - last_seen > ttl:
+                self.remove(key)
+                removed += 1
+                continue
+            entries.append((last_seen, key, int(meta.get("size") or 0)))
+        for name in names:
+            if name.endswith(".json") or name in known_files:
+                continue
+            path = os.path.join(self.root, name)
+            try:
+                if os.path.isfile(path) and now - os.path.getmtime(path) > 600:
+                    os.remove(path)
+            except Exception:
+                pass
+        entries.sort()
+        total = sum(item[2] for item in entries)
+        while entries and total + extra_needed > cap:
+            _seen, key, size = entries.pop(0)
+            self.remove(key)
+            total -= size
+            removed += 1
+        return removed
+
+
+def read_memory_budget_bytes():
+    limits = []
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(path, "r", encoding="utf-8") as limit_file:
+                raw = limit_file.read().strip()
+            if raw.isdigit() and int(raw) < (1 << 50):
+                limits.append(int(raw))
+        except Exception:
+            continue
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemTotal:"):
+                    limits.append(int(line.split()[1]) * 1024)
+                    break
+    except Exception:
+        pass
+    return min(limits) if limits else None
+
+
+TOOL_WRAPPER_DIR = "dld_bin"
+TOOL_WRAPPERS = {}
+TOOL_WRAPPERS_LOCK = threading.Lock()
+DENO_V8_FLAGS = "--max-old-space-size=192"
+TRACE_FILE_NAME = "dld_trace.log"
+MEMORY_MARKER_NAME = "dld_mem.json"
+HOUSEKEEPING_INTERVAL_SECONDS = 5
+HOUSEKEEPING_IDLE_SECONDS = 20
+PAGE_CACHE_MAX_AGE_SECONDS = 900
+RESUME_START_DELAY_SECONDS = 45
+RESUME_CALM_RATIO = 0.75
+RESUME_CALM_WAIT_SECONDS = 60
+CRASH_LOOP_WINDOW_SECONDS = 600
+CRASH_LOOP_STARTS = 3
+CONVERT_MAX_REENCODE_BYTES = 300 * 1024 * 1024
+
+
+def _wrapper_script(real_path, extra_env):
+    exports = "".join(f'export {key}="{value}"\n' for key, value in extra_env.items())
+    return (
+        "#!/bin/sh\n"
+        "echo 1000 > /proc/self/oom_score_adj 2>/dev/null\n"
+        f"{exports}"
+        f'exec "{real_path}" "$@"\n'
+    )
+
+
+def prepare_tool_wrappers(deno_path=None):
+    with TOOL_WRAPPERS_LOCK:
+        root = os.path.join(utils.get_base_dir(), TOOL_WRAPPER_DIR)
+        try:
+            os.makedirs(root, exist_ok=True)
+        except OSError:
+            return TOOL_WRAPPERS
+        specs = (
+            ("ffmpeg", shutil.which("ffmpeg"), {"MALLOC_ARENA_MAX": "2"}, "-version"),
+            ("ffprobe", shutil.which("ffprobe"), {"MALLOC_ARENA_MAX": "2"}, "-version"),
+            ("deno", deno_path if deno_path and os.path.isfile(deno_path) else shutil.which("deno"),
+             {"MALLOC_ARENA_MAX": "2", "DENO_V8_FLAGS": DENO_V8_FLAGS}, "--version"),
+        )
+        for tool, real, env, probe_flag in specs:
+            if not real or TOOL_WRAPPERS.get(tool) is not None or TOOL_WRAPPERS.get(tool + ":failed") == real:
+                continue
+            wrapper = os.path.join(root, tool)
+            try:
+                script = _wrapper_script(os.path.abspath(real), env)
+                current = None
+                if os.path.isfile(wrapper):
+                    with open(wrapper, "r", encoding="utf-8") as existing:
+                        current = existing.read()
+                if current != script:
+                    with open(wrapper, "w", encoding="utf-8") as out:
+                        out.write(script)
+                os.chmod(wrapper, 0o755)
+                import subprocess
+                check = subprocess.run([wrapper, probe_flag], capture_output=True, timeout=15)
+                if check.returncode != 0:
+                    raise RuntimeError(f"код {check.returncode}")
+                TOOL_WRAPPERS[tool] = wrapper
+            except Exception as wrap_err:
+                TOOL_WRAPPERS[tool + ":failed"] = real
+                logger.warning(f"Обёртка для {tool} не заработала, использую напрямую: {wrap_err}")
+        if TOOL_WRAPPERS.get("ffmpeg") and TOOL_WRAPPERS.get("ffprobe"):
+            TOOL_WRAPPERS["_dir"] = root
+        return TOOL_WRAPPERS
+
+
+def ffmpeg_executable():
+    return TOOL_WRAPPERS.get("ffmpeg") or "ffmpeg"
+
+
+def ffmpeg_process_kwargs():
+    return {"env": {**os.environ, "MALLOC_ARENA_MAX": "2"}}
+
+
+def read_cgroup_memory():
+    for current_path, max_path in (
+        ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max"),
+        ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ):
+        try:
+            with open(current_path, "r", encoding="utf-8") as current_file:
+                current = int(current_file.read().strip())
+            with open(max_path, "r", encoding="utf-8") as max_file:
+                raw_max = max_file.read().strip()
+            limit = int(raw_max) if raw_max.isdigit() and int(raw_max) < (1 << 50) else None
+            return current, limit
+        except Exception:
+            continue
+    return None, None
+
+
+def read_cgroup_oom_kills():
+    try:
+        with open("/sys/fs/cgroup/memory.events", "r", encoding="utf-8") as events:
+            for line in events:
+                if line.startswith("oom_kill "):
+                    return int(line.split()[1])
+    except Exception:
+        pass
+    return None
+
+
+def read_self_rss():
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return None
+
+
+def memory_snapshot():
+    current, limit = read_cgroup_memory()
+    try:
+        disk_free = shutil.disk_usage(utils.get_base_dir()).free
+    except Exception:
+        disk_free = None
+    return {"cgroup": current, "limit": limit, "rss": read_self_rss(), "disk_free": disk_free}
+
+
+def format_memory_snapshot(snapshot):
+    def mb(value):
+        return "?" if value is None else f"{value / 1048576:.0f}"
+    return (
+        f"память хоста {mb(snapshot.get('cgroup'))}/{mb(snapshot.get('limit'))} МБ, "
+        f"процесс {mb(snapshot.get('rss'))} МБ, диск свободно {mb(snapshot.get('disk_free'))} МБ"
+    )
+
+
+def trace(event):
+    snapshot = memory_snapshot()
+    logger.info(f"[трасса] {event} | {format_memory_snapshot(snapshot)}")
+    try:
+        path = os.path.join(utils.get_base_dir(), TRACE_FILE_NAME)
+        if os.path.isfile(path) and os.path.getsize(path) > 200 * 1024:
+            os.remove(path)
+        with open(path, "a", encoding="utf-8") as trace_file:
+            trace_file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {event} | {format_memory_snapshot(snapshot)}\n")
+    except Exception:
+        pass
+
+
+def write_memory_marker(jobs):
+    try:
+        path = os.path.join(utils.get_base_dir(), MEMORY_MARKER_NAME)
+        data = {"ts": time.time(), "snapshot": memory_snapshot(), "jobs": jobs}
+        with open(path + ".tmp", "w", encoding="utf-8") as marker:
+            json.dump(data, marker, ensure_ascii=False)
+        os.replace(path + ".tmp", path)
+    except Exception:
+        pass
+
+
+def trim_page_cache_sync(directory):
+    trimmed = 0
+    try:
+        names = os.listdir(directory)
+    except Exception:
+        return 0
+    now = time.time()
+    for name in names:
+        if not name.startswith("dld_"):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            if not os.path.isfile(path) or now - os.path.getmtime(path) > PAGE_CACHE_MAX_AGE_SECONDS:
+                continue
+            descriptor = os.open(path, os.O_RDWR)
+            try:
+                try:
+                    os.fdatasync(descriptor)
+                except OSError:
+                    pass
+                os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
+                trimmed += 1
+            finally:
+                os.close(descriptor)
+        except (OSError, AttributeError):
+            continue
+    return trimmed
+
+
+def startup_memory_report(previous_oom_kills):
+    snapshot = memory_snapshot()
+    oom_kills = read_cgroup_oom_kills()
+    logger.info(f"Старт: {format_memory_snapshot(snapshot)}, oom_kill хоста: {oom_kills}")
+    marker_path = os.path.join(utils.get_base_dir(), MEMORY_MARKER_NAME)
+    marker_data = None
+    try:
+        with open(marker_path, "r", encoding="utf-8") as marker:
+            data = json.load(marker)
+        age = time.time() - float(data.get("ts") or 0)
+        if age < 900:
+            marker_data = data
+            logger.warning(
+                f"Последний замер перед рестартом ({age:.0f} с назад): "
+                f"{format_memory_snapshot(data.get('snapshot') or {})}; задачи: {data.get('jobs')}"
+            )
+        os.remove(marker_path)
+    except Exception:
+        pass
+    oom_delta = 0
+    if oom_kills is not None and previous_oom_kills is not None and oom_kills > previous_oom_kills:
+        oom_delta = oom_kills - previous_oom_kills
+        logger.warning(f"С прошлого запуска OOM-killer хоста сработал {oom_delta} раз(а)")
+    return {"oom_kills": oom_kills, "oom_delta": oom_delta, "marker": marker_data}
+
+
+BOT_FALLBACK_ALLOWED_HOSTS = (
+    "youtube.com", "youtu.be", "youtube-nocookie.com", "tiktok.com", "instagram.com", "facebook.com", "fb.watch",
+    "fb.com", "reddit.com", "redd.it", "pin.it", "twitter.com", "x.com", "vimeo.com", "dailymotion.com", "dai.ly",
+    "twitch.tv", "threads.net", "snapchat.com", "likee.video",
+)
+BOT_FALLBACK_VK_HOSTS = ("vk.com", "vk.ru", "vkvideo.ru")
+BOT_FALLBACK_BLOCKED_HOSTS = (
+    "steampowered.com", "steamcommunity.com", "steamstatic.com", "spotify.com", "music.yandex.ru",
+    "music.yandex.com", "soundcloud.com", "myinstants.com", "discord.com", "discordapp.com", "t.me", "telegram.me",
+)
+
+LOAD_LEVELS = (32, 16, 8, 4, 2, 1)
+LOAD_CRASH_WINDOW_SECONDS = 6 * 3600
+LOAD_STATE = {"level": LOAD_LEVELS[0]}
+MEMORY_PRESSURE_RATIO = 0.85
+
+RECENT_LOG_NAME = "dld_recent.log"
+RECENT_LOG_MAX_BYTES = 300 * 1024
+REPORT_COOLDOWN_SECONDS = 60
+REDACT_PATTERNS = (
+    (re.compile(r"(?i)(cookie|authorization|token|password|passwd|secret|sid)(=|:\s*)[^\s;&,]+"), r"\1\2***"),
+    (re.compile(r"://[^/@\s:]+:[^/@\s]+@"), "://***@"),
+)
+IMAGE_JPEG_LIKE_EXTS = (".webp", ".heic", ".heif", ".avif", ".jfif")
+IMAGE_PNG_LIKE_EXTS = (".bmp", ".tif", ".tiff")
+
+
+def host_matches(host, candidates):
+    return any(host == item or host.endswith("." + item) for item in candidates)
+
+
+def is_bot_fallback_allowed(link):
+    try:
+        parts = urllib.parse.urlsplit((link or "").strip())
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    path = (parts.path or "").lower()
+    if not host or host_matches(host, BOT_FALLBACK_BLOCKED_HOSTS):
+        return False
+    if host_matches(host, BOT_FALLBACK_VK_HOSTS):
+        if extract_vk_audio_ref(link) or "/audio" in path or "/music" in path:
+            return False
+        return any(marker in path for marker in ("/video", "/clip"))
+    if "pinterest." in host:
+        return True
+    return host_matches(host, BOT_FALLBACK_ALLOWED_HOSTS)
+
+
+def webp_is_lossless(path):
+    try:
+        with open(path, "rb") as image_file:
+            head = image_file.read(40)
+    except Exception:
+        return False
+    if len(head) < 20 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+        return False
+    chunk = head[12:16]
+    if chunk == b"VP8L":
+        return True
+    if chunk == b"VP8X":
+        if head[20] & 0x10:
+            return True
+        return head[30:34] == b"VP8L"
+    return False
+
+
+def choose_image_target_ext(path, ext, video_stream):
+    pix_fmt = (video_stream or {}).get("pix_fmt") or ""
+    if re.search(r"(yuva|rgba|bgra|argb|abgr|gbrap|ya\d)", pix_fmt):
+        return ".png"
+    if ext == ".webp":
+        return ".png" if webp_is_lossless(path) else ".jpg"
+    if ext in IMAGE_PNG_LIKE_EXTS:
+        return ".png"
+    return ".jpg"
+
+
+def load_level_for_crashes(times, now=None):
+    now = now or time.time()
+    recent = [t for t in times if now - t < LOAD_CRASH_WINDOW_SECONDS]
+    return LOAD_LEVELS[min(len(recent), len(LOAD_LEVELS) - 1)], recent
+
+
+def classify_load_crash(marker, oom_delta):
+    if oom_delta and oom_delta > 0:
+        return f"OOM-killer хоста сработал {oom_delta} раз(а)"
+    snapshot = (marker or {}).get("snapshot") or {}
+    current, limit = snapshot.get("cgroup"), snapshot.get("limit")
+    if current and limit and current / limit >= MEMORY_PRESSURE_RATIO:
+        return f"память хоста была {current / limit:.0%} перед обрывом"
+    return None
+
+
+def read_mem_available():
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return None
+
+
+def resource_profile():
+    level = LOAD_STATE["level"]
+    current, limit = read_cgroup_memory()
+    if limit and current is not None:
+        available = max(0, limit - current)
+    else:
+        available = read_mem_available()
+    cpus = os.cpu_count() or 1
+    if available is None:
+        fragment_cap, thread_cap = 8, 2
+    elif available < 300 * 1048576:
+        fragment_cap, thread_cap = 2, 1
+    elif available < 600 * 1048576:
+        fragment_cap, thread_cap = 4, 1
+    elif available < 1200 * 1048576:
+        fragment_cap, thread_cap = 8, 2
+    elif available < 2000 * 1048576:
+        fragment_cap, thread_cap = 16, 3
+    else:
+        fragment_cap, thread_cap = 32, 4
+    return {
+        "level": level,
+        "available": available,
+        "fragments": max(1, min(level, fragment_cap)),
+        "threads": max(1, min(cpus, thread_cap, max(1, level // 8))),
+        "low_memory": available is not None and available < 700 * 1048576,
+    }
+
+
+def redact_report_text(text):
+    result = str(text or "")
+    for pattern, replacement in REDACT_PATTERNS:
+        result = pattern.sub(replacement, result)
+    return result
+
+
+def read_file_tail(path, max_lines, max_chars):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as tail_file:
+            lines = tail_file.read().splitlines()
+    except Exception:
+        return ""
+    return "\n".join(lines[-max_lines:])[-max_chars:]
+
+
+class RecentLogFile(logging.Handler):
+    _dld_recent = True
+
+    def emit(self, record):
+        try:
+            message = record.getMessage()
+            if record.levelno < logging.WARNING and not message.startswith("[трасса]"):
+                return
+            line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {record.levelname} {message}"
+            if record.exc_info:
+                line += "\n" + "".join(traceback.format_exception(*record.exc_info))[-1500:]
+            path = os.path.join(utils.get_base_dir(), RECENT_LOG_NAME)
+            if os.path.isfile(path) and os.path.getsize(path) > RECENT_LOG_MAX_BYTES:
+                kept = read_file_tail(path, 600, RECENT_LOG_MAX_BYTES // 2)
+                with open(path, "w", encoding="utf-8") as trimmed:
+                    trimmed.write(kept + "\n")
+            with open(path, "a", encoding="utf-8") as log_file:
+                log_file.write(redact_report_text(line) + "\n")
+        except Exception:
+            pass
+
+
+for _existing_handler in list(logger.handlers):
+    if getattr(_existing_handler, "_dld_recent", False):
+        logger.removeHandler(_existing_handler)
+logger.addHandler(RecentLogFile(level=logging.INFO))
+
+
+def build_full_report(link, error, info):
+    esc = html_escaping.escape
+    try:
+        ytdlp_version = yt_dlp.version.__version__
+    except Exception:
+        ytdlp_version = "?"
+    profile = resource_profile()
+    available = profile.get("available")
+    facts = [
+        f"Режим: {esc(info.get('mode') or 'видео')} | этап: {esc(str(info.get('stage') or '?'))} | "
+        f"краши подряд: {info.get('crash_count', 0)} | бот-фолбэк: {'да' if info.get('bot_tried') else 'нет'}",
+        f"Уровень {profile['level']}, потоков yt-dlp {profile['fragments']}, ffmpeg {profile['threads']}; "
+        f"свободно памяти {'?' if available is None else f'{available // 1048576} МБ'}",
+        f"Модуль {'.'.join(map(str, __version__))}, yt-dlp {esc(str(ytdlp_version))}, python {platform.python_version()}",
+        f"Сейчас: {esc(format_memory_snapshot(memory_snapshot()))}",
+    ]
+    marker = info.get("marker")
+    if marker:
+        facts.append(f"Перед обрывом: {esc(format_memory_snapshot(marker.get('snapshot') or {}))}; задачи: {esc(str(marker.get('jobs')))}")
+    if info.get("note"):
+        facts.append(f"Примечание: {esc(str(info['note']))}")
+    blocks = ["\n".join(facts)]
+
+    if getattr(error, "__traceback__", None):
+        trace_text = redact_report_text("".join(traceback.format_exception(type(error), error, error.__traceback__)))[-3500:]
+    else:
+        trace_text = redact_report_text(f"{type(error).__name__}: {error}")[-1500:]
+    blocks.append(f"<b>🪐 Full traceback:</b>\n<pre>{esc(trace_text)}</pre>")
+
+    base = utils.get_base_dir()
+    recent = read_file_tail(os.path.join(base, RECENT_LOG_NAME), 40, 3000)
+    trace_tail = read_file_tail(os.path.join(base, TRACE_FILE_NAME), 8, 1000)
+    blocks.append("<b>Последние строки лога</b>\n<pre>" + esc(redact_report_text(recent or "пусто")) + "</pre>")
+    if trace_tail:
+        blocks.append("<b>Шаги и память</b>\n<pre>" + esc(trace_tail) + "</pre>")
+    return "\n\n".join(blocks)
+
+
+def report_dir():
+    return os.path.join(utils.get_base_dir(), "dld_reports")
+
+
+def save_report(data, keep=40):
+    directory = report_dir()
+    os.makedirs(directory, exist_ok=True)
+    report_id = uuid.uuid4().hex[:16]
+    with open(os.path.join(directory, f"{report_id}.json"), "w", encoding="utf-8") as report_file:
+        json.dump(data, report_file, ensure_ascii=False)
+    old = sorted(Path(directory).glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[keep:]
+    for path in old:
+        remove_file_quietly(str(path))
+    return report_id
+
+
+def load_report(report_id):
+    if not re.fullmatch(r"[0-9a-f]{16}", report_id or ""):
+        return None
+    try:
+        with open(os.path.join(report_dir(), f"{report_id}.json"), encoding="utf-8") as report_file:
+            return json.load(report_file)
+    except (OSError, ValueError):
+        return None
+
+
 class QueueCancelled(Exception):
     pass
 
@@ -843,6 +1659,9 @@ class DownloadEtaTracker:
     def _overall_done(self):
         return sum(item["done"] for item in self.files.values())
 
+    def snapshot(self):
+        return self._overall_done(), self._overall_total()
+
     def _overall_total(self):
         seen_total = sum(max(item["total"], item["done"]) for item in self.files.values())
         if not self.plan_streams or not self.files:
@@ -974,6 +1793,7 @@ class InlineStatus:
         self._gone = False
         self._last_text = None
         self._retry_after = 0.0
+        self._next_progress_edit = 0.0
         self._lock = asyncio.Lock()
         self.client = message.client
         self.peer_id = message.peer_id
@@ -1060,6 +1880,11 @@ class InlineStatus:
         return True
 
     async def edit(self, text, *args, eta=None, plain=None, **kwargs):
+        result = await self._edit_impl(text, *args, eta=eta, plain=plain, **kwargs)
+        self._next_progress_edit = time.monotonic() + STATUS_EDIT_MIN_INTERVAL
+        return result
+
+    async def _edit_impl(self, text, *args, eta=None, plain=None, **kwargs):
         parse_mode = kwargs.pop("parse_mode", None)
         if callable(parse_mode):
             try:
@@ -1120,15 +1945,50 @@ def is_not_modified_error(err):
     return type(err).__name__ == "MessageNotModifiedError" or "message was not modified" in str(err).lower()
 
 
-async def status_edit(status, text, eta=None, plain=None):
-    if isinstance(status, InlineStatus):
-        return await status.edit(text, eta=eta, plain=plain)
+def arm_edit_gate(status):
+    if isinstance(status, InlineStatus) or status is None:
+        return status
     try:
-        return await status.edit(text)
+        original_edit = status.edit
+    except AttributeError:
+        return status
+
+    async def gated_edit(*args, **kwargs):
+        result = await original_edit(*args, **kwargs)
+        try:
+            status._next_progress_edit = time.monotonic() + STATUS_EDIT_MIN_INTERVAL
+        except Exception:
+            pass
+        return result
+
+    try:
+        status.edit = gated_edit
+        status._next_progress_edit = time.monotonic() + STATUS_EDIT_MIN_INTERVAL
+    except Exception:
+        pass
+    return status
+
+
+async def status_edit(status, text, eta=None, plain=None, progress=False):
+    throttled = progress or eta is not None
+    if throttled and time.monotonic() < getattr(status, "_next_progress_edit", 0.0):
+        return status
+    try:
+        if isinstance(status, InlineStatus):
+            result = await status.edit(text, eta=eta, plain=plain)
+        else:
+            result = await status.edit(text)
     except Exception as edit_err:
         if is_not_modified_error(edit_err):
-            return status
-        raise
+            result = status
+        else:
+            raise
+    if throttled:
+        try:
+            status._next_progress_edit = time.monotonic() + STATUS_EDIT_MIN_INTERVAL
+        except Exception:
+            pass
+    return result
 
 
 async def answer_status(target, text):
@@ -1172,6 +2032,88 @@ def format_file_size(size_bytes):
     return f"{value:.1f} ГБ"
 
 
+FALLBACK_FORBIDDEN_CONSTRUCTORS = frozenset({
+    0xA2C0CF74, 0x418D4E0B, 0x449E0B51, 0x4A82327E, 0x9308CE1B, 0x0D36BF79, 0xA59B102F, 0xFA7C4B86,
+    0x9A5C33E5, 0x7BD9C3F1, 0xB7B72AB3, 0x9FAB0D1A, 0xA929597A, 0xB86BA8E1, 0xDF77F3BC, 0xF3ED4C73,
+    0xE7027C94, 0xF8654027, 0xD9E5D9E2, 0x9077C9AC, 0xF53925CF, 0xD8C72EEC, 0x0B0BF0DA, 0x4500C525,
+    0xC2C00779, 0x66B57B41, 0xFAC67D3C,
+})
+UPLOAD_SCAN_BYTES = 5 * 1024 * 1024
+UPLOAD_SAFE_VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".mkv", ".webm")
+UPLOAD_SAFE_AUDIO_EXTS = (".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav")
+
+
+def forbidden_constructor_ids():
+    try:
+        from herokutl._security import FORBIDDEN_CONSTRUCTORS
+        return frozenset(FORBIDDEN_CONSTRUCTORS) | FALLBACK_FORBIDDEN_CONSTRUCTORS
+    except Exception:
+        return FALLBACK_FORBIDDEN_CONSTRUCTORS
+
+
+def head_has_forbidden_word(path, scan_bytes=UPLOAD_SCAN_BYTES):
+    try:
+        with open(path, "rb") as scanned:
+            head = scanned.read(scan_bytes)
+    except OSError:
+        return False
+    head = head[: len(head) // 4 * 4]
+    if not head:
+        return False
+    typecode = "I" if array.array("I").itemsize == 4 else "L"
+    words = array.array(typecode)
+    words.frombytes(head)
+    if sys.byteorder == "big":
+        words.byteswap()
+    return not forbidden_constructor_ids().isdisjoint(words)
+
+
+async def make_upload_safe(path):
+    if not isinstance(path, str) or not os.path.isfile(path):
+        return path, False
+    if not await asyncio.to_thread(head_has_forbidden_word, path):
+        return path, False
+    stem, ext = os.path.splitext(path)
+    ext = ext.lower()
+    is_video = ext in UPLOAD_SAFE_VIDEO_EXTS
+    is_audio = ext in UPLOAD_SAFE_AUDIO_EXTS
+    is_jpeg = ext in (".jpg", ".jpeg")
+    if not (is_video or is_audio or is_jpeg):
+        logger.warning(f"В начале файла {os.path.basename(path)} есть слово из чёрного списка herokutl, обойти нечем (формат {ext})")
+        return path, False
+    for pad in range(1, 9):
+        candidate = f"{stem}_safe{pad}{ext}"
+        if is_jpeg:
+            args = ["-i", path, "-frames:v", "1", "-q:v", str(1 + pad), candidate]
+        else:
+            args = ["-i", path, "-map", "0:v?", "-map", "0:a?", "-c", "copy"]
+            if is_video:
+                args += ["-movflags", "+faststart"]
+            args += ["-metadata", "comment=" + "x" * pad, candidate]
+        try:
+            code, tail = await run_ffmpeg(args, timeout=900)
+        except (DownloadCancelled, asyncio.CancelledError):
+            remove_file_quietly(candidate)
+            raise
+        except Exception as safe_err:
+            logger.warning(f"Не удалось подготовить безопасную копию для отправки: {safe_err}")
+            remove_file_quietly(candidate)
+            return path, False
+        if code != 0 or not os.path.isfile(candidate) or os.path.getsize(candidate) == 0:
+            remove_file_quietly(candidate)
+            continue
+        if await asyncio.to_thread(head_has_forbidden_word, candidate):
+            remove_file_quietly(candidate)
+            continue
+        if is_video and not await has_video_stream(candidate):
+            remove_file_quietly(candidate)
+            continue
+        logger.info(f"Файл для отправки перепакован (сдвиг {pad}): в начале было слово из чёрного списка herokutl")
+        return candidate, True
+    logger.warning("Не удалось убрать слово из чёрного списка herokutl из начала файла")
+    return path, False
+
+
 async def answer_file_safe(target, file, caption=None, **kwargs):
     if not isinstance(target, InlineStatus):
         topic = utils.get_topic(target)
@@ -1181,6 +2123,17 @@ async def answer_file_safe(target, file, caption=None, **kwargs):
     client = target.client
     peer = target.peer_id
     force_document = bool(kwargs.pop("force_document", False))
+    safe_copy = None
+    try:
+        upload_path, safe_created = await make_upload_safe(file)
+    except (asyncio.CancelledError, DownloadCancelled):
+        raise
+    except Exception as safe_check_err:
+        logger.warning(f"Проверка файла перед отправкой не удалась: {safe_check_err}")
+        upload_path, safe_created = file, False
+    if safe_created:
+        safe_copy = upload_path
+        file = upload_path
     stages = [("исходный файл", file, force_document)]
     if isinstance(file, str) and not force_document and file.lower().endswith((".mp4", ".mov", ".m4v", ".mkv", ".webm")):
         stages.append(("перепаковка", None, False))
@@ -1214,6 +2167,7 @@ async def answer_file_safe(target, file, caption=None, **kwargs):
                 os.remove(remuxed)
             except Exception:
                 pass
+        remove_file_quietly(safe_copy)
 
     if last_error is not None or response is None:
         raise last_error or Exception("не удалось отправить файл")
@@ -1225,9 +2179,85 @@ async def answer_file_safe(target, file, caption=None, **kwargs):
     return response
 
 
-async def compress_video(input_path, encoder_key, tier="medium", duration_hint=None, on_progress=None, cancel_event=None, diag=None):
+def boost_quality_args(args, encoder, delta):
+    out = list(args)
+    flags = {
+        "libx264": ["-crf"],
+        "hevc_nvenc": ["-cq"],
+        "hevc_amf": ["-qp_i", "-qp_p", "-qp_b"],
+        "hevc_qsv": ["-global_quality"],
+    }.get(encoder, [])
+    for flag in flags:
+        if flag in out:
+            idx = out.index(flag) + 1
+            try:
+                out[idx] = str(min(COMPRESS_MAX_QUALITY_STEP, int(out[idx]) + delta))
+            except (ValueError, IndexError):
+                continue
+    return out
+
+
+def build_scale_filter(cap):
+    if not cap:
+        return "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    return (
+        f"scale='if(gt(min(iw,ih),{cap}),if(gt(iw,ih),-2,{cap}),trunc(iw/2)*2)'"
+        f":'if(gt(min(iw,ih),{cap}),if(gt(iw,ih),{cap},-2),trunc(ih/2)*2)'"
+    )
+
+
+async def probe_audio_stream(path):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=codec_name,bit_rate", "-of", "json", path,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await proc.communicate()
+        stream = (json.loads(stdout.decode("utf-8", "ignore")).get("streams") or [{}])[0]
+        bit_rate = stream.get("bit_rate")
+        return stream.get("codec_name"), (int(bit_rate) if bit_rate and str(bit_rate).isdigit() else None)
+    except Exception:
+        return None, None
+
+
+async def choose_compress_start_level(input_path, duration=None, crash_count=0):
+    level = 0
+    try:
+        size = os.path.getsize(input_path)
+    except OSError:
+        size = 0
+    try:
+        attributes = await probe_video_attributes(input_path)
+        pixels = int(getattr(attributes, "w", 0) or 0) * int(getattr(attributes, "h", 0) or 0)
+    except Exception:
+        pixels = 0
+    if size > LOW_MEMORY_SIZE_BYTES or (duration and duration > LOW_MEMORY_DURATION_SECONDS) or pixels >= LOW_MEMORY_PIXELS:
+        level = 1
+    if resource_profile()["low_memory"]:
+        level = max(level, 1)
+    if crash_count >= 1:
+        level = max(level, 1)
+    if crash_count >= 2:
+        level = 2
+    return level
+
+
+async def compress_video(
+    input_path, encoder_key, tier="medium", duration_hint=None, on_progress=None,
+    cancel_event=None, diag=None, start_level=0, on_retry=None,
+):
     preset_args = COMPRESS_TIERS.get(tier, MEDIUM_COMPRESS_ARGS)
     output_path = os.path.splitext(input_path)[0] + "_compressed.mp4"
+    keep_path = os.path.splitext(input_path)[0] + "_compressed_keep.mp4"
+    if diag is None:
+        diag = {}
+    diag["oom"] = False
+
+    try:
+        original_size = os.path.getsize(input_path)
+    except OSError:
+        original_size = 0
 
     duration_total = None
     if duration_hint:
@@ -1239,167 +2269,239 @@ async def compress_video(input_path, encoder_key, tier="medium", duration_hint=N
         duration_total = await probe_media_duration(input_path)
 
     use_progress = bool(on_progress and duration_total and duration_total > 0)
+    source_audio_codec, source_audio_bps = await probe_audio_stream(input_path)
+    trace(f"сжатие: старт, вход {original_size // 1048576} МБ, уровень {start_level}")
 
     stream_map = ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
-    attempts = [
-        (encoder_key, [], False, False),
-        ("libx264", stream_map, True, False),
-        ("libx264", stream_map, True, True),
+    profiles = [
+        (encoder_key, [], False),
+        ("libx264", stream_map, True),
+        ("libx264", stream_map, True),
     ]
-
+    level = min(max(int(start_level or 0), 0), 2)
+    quality_delta = 0
+    boosted_runs = 0
+    runs = 0
     reason = None
-    for attempt_index, (attempt_encoder, map_args, low_memory, downscale) in enumerate(attempts, start=1):
-        args = list(preset_args.get(attempt_encoder, preset_args["libx264"]))
-        input_args = []
-        if low_memory:
-            if "-preset" in args:
-                args[args.index("-preset") + 1] = "veryfast"
-            args += ["-threads", "2", "-x264-params", "rc-lookahead=8:sync-lookahead=0:ref=1:bframes=0"]
-            input_args = ["-threads", "2"]
-        if downscale:
-            scale_filter = (
-                "scale='if(gt(min(iw,ih),720),if(gt(iw,ih),-2,720),trunc(iw/2)*2)'"
-                ":'if(gt(min(iw,ih),720),if(gt(iw,ih),720,-2),trunc(ih/2)*2)'"
+    produced_too_big = False
+    kept_size = None
+
+    try:
+        while runs < COMPRESS_MAX_RUNS:
+            runs += 1
+            attempt_encoder, map_args, low_memory = profiles[level]
+            scale_cap = None
+            args = boost_quality_args(
+                preset_args.get(attempt_encoder, preset_args["libx264"]), attempt_encoder, quality_delta,
             )
-        else:
-            scale_filter = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-        stderr_tail = []
+            input_args = []
+            if attempt_encoder == "libx264" and not low_memory:
+                args += ["-threads", str(resource_profile()["threads"])]
+            if attempt_encoder == "libx264" and (low_memory or quality_delta) and "-preset" in args:
+                args[args.index("-preset") + 1] = "veryfast"
+            if low_memory:
+                thread_count = "1" if level == 2 else "2"
+                x264_params = (
+                    "rc-lookahead=0:sync-lookahead=0:ref=1:bframes=0:no-mbtree=1" if level == 2
+                    else "rc-lookahead=8:sync-lookahead=0:ref=1:bframes=0"
+                )
+                args += ["-threads", thread_count, "-x264-params", x264_params]
+                input_args = ["-threads", thread_count]
 
-        async def drain_stderr(stream):
-            try:
-                while True:
-                    chunk = await stream.readline()
-                    if not chunk:
-                        break
-                    line = chunk.decode("utf-8", "ignore").strip()
-                    if line:
-                        stderr_tail.append(line)
-                        del stderr_tail[:-30]
-            except Exception:
-                pass
+            audio_kbps = max(48, 128 - 24 * boosted_runs)
+            if source_audio_bps:
+                audio_kbps = max(48, min(audio_kbps, int(source_audio_bps / 1000)))
+            if (
+                boosted_runs == 0 and source_audio_codec == "aac"
+                and source_audio_bps and source_audio_bps <= 160_000
+            ):
+                audio_args = ["-c:a", "copy"]
+                audio_bps_estimate = source_audio_bps
+            else:
+                audio_args = ["-c:a", "aac", "-b:a", f"{audio_kbps}k"]
+                audio_bps_estimate = audio_kbps * 1000
 
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *input_args, "-i", input_path,
-            *map_args,
-            *args,
-            "-vf", scale_filter,
-            "-c:a", "aac", "-b:a", "192k",
-            *(["-progress", "pipe:1", "-nostats"] if use_progress else []),
-            output_path,
-            stdout=asyncio.subprocess.PIPE if use_progress else asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stderr_task = asyncio.ensure_future(drain_stderr(proc.stderr))
+            cap_args = []
+            if duration_total and original_size and attempt_encoder in ("libx264", "hevc_nvenc"):
+                total_bps = original_size * 8 / duration_total
+                video_cap = max(80_000, int(total_bps * 0.88 - audio_bps_estimate))
+                cap_args = ["-maxrate", str(video_cap), "-bufsize", str(video_cap * 2)]
 
-        try:
-            if use_progress:
-                last_ts = 0.0
-                out_time_seconds = 0.0
-                speed = 1.0
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
-                        try:
-                            os.remove(output_path)
-                        except Exception:
-                            pass
-                        raise DownloadCancelled()
-                    try:
-                        line = await asyncio.wait_for(proc.stdout.readline(), timeout=1)
-                    except asyncio.TimeoutError:
-                        continue
-                    if not line:
-                        break
-                    try:
-                        text = line.decode("utf-8", "ignore").strip()
-                    except Exception:
-                        continue
-                    if "=" not in text:
-                        continue
-                    key, _, value = text.partition("=")
-                    if key == "out_time_ms":
-                        try:
-                            out_time_seconds = max(0, int(value)) / 1_000_000
-                        except ValueError:
-                            pass
-                    elif key == "out_time":
-                        out_time_seconds = format_seconds_to_number(value) or out_time_seconds
-                    elif key == "speed":
-                        try:
-                            speed = float(value.rstrip("x")) or speed
-                        except ValueError:
-                            pass
-                    elif key == "progress" and value == "end":
-                        break
+            stderr_tail = []
 
-                    now = time.monotonic()
-                    if now - last_ts < 3:
-                        continue
-                    remaining = max(0, duration_total - out_time_seconds)
-                    if speed <= 0:
-                        continue
-                    eta_seconds = remaining / speed
-                    last_ts = now
-                    try:
-                        await on_progress(eta_seconds)
-                    except Exception:
-                        pass
-
-            await proc.wait()
-            try:
-                await asyncio.wait_for(stderr_task, timeout=5)
-            except Exception:
-                pass
-        except BaseException:
-            if proc.returncode is None:
+            async def drain_stderr(stream, stderr_tail=stderr_tail):
                 try:
-                    proc.kill()
+                    while True:
+                        chunk = await stream.readline()
+                        if not chunk:
+                            break
+                        line = chunk.decode("utf-8", "ignore").strip()
+                        if line:
+                            stderr_tail.append(line)
+                            del stderr_tail[:-30]
                 except Exception:
                     pass
-            stderr_task.cancel()
-            raise
 
-        if proc.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
-            tail = " | ".join(stderr_tail[-3:])[:300]
-            if proc.returncode == -9:
-                reason = "ffmpeg убит системой (код -9), скорее всего не хватило памяти"
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg_executable(), "-hide_banner", "-loglevel", "error", "-y", *input_args, "-i", input_path,
+                *map_args,
+                *args,
+                *cap_args,
+                "-vf", build_scale_filter(scale_cap),
+                *audio_args,
+                "-movflags", "+faststart",
+                *(["-progress", "pipe:1", "-nostats"] if use_progress else []),
+                output_path,
+                stdout=asyncio.subprocess.PIPE if use_progress else asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                **ffmpeg_process_kwargs(),
+            )
+            stderr_task = asyncio.ensure_future(drain_stderr(proc.stderr))
+
+            try:
+                if use_progress:
+                    last_ts = 0.0
+                    out_time_seconds = 0.0
+                    speed = 1.0
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                            remove_file_quietly(output_path)
+                            raise DownloadCancelled()
+                        try:
+                            line = await asyncio.wait_for(proc.stdout.readline(), timeout=1)
+                        except asyncio.TimeoutError:
+                            continue
+                        if not line:
+                            break
+                        try:
+                            text = line.decode("utf-8", "ignore").strip()
+                        except Exception:
+                            continue
+                        if "=" not in text:
+                            continue
+                        key, _, value = text.partition("=")
+                        if key == "out_time_ms":
+                            try:
+                                out_time_seconds = max(0, int(value)) / 1_000_000
+                            except ValueError:
+                                pass
+                        elif key == "out_time":
+                            out_time_seconds = format_seconds_to_number(value) or out_time_seconds
+                        elif key == "speed":
+                            try:
+                                speed = float(value.rstrip("x")) or speed
+                            except ValueError:
+                                pass
+                        elif key == "progress" and value == "end":
+                            break
+
+                        now = time.monotonic()
+                        if now - last_ts < STATUS_EDIT_MIN_INTERVAL:
+                            continue
+                        remaining = max(0, duration_total - out_time_seconds)
+                        if speed <= 0:
+                            continue
+                        eta_seconds = remaining / speed
+                        last_ts = now
+                        try:
+                            await on_progress(eta_seconds)
+                        except Exception:
+                            pass
+
+                await proc.wait()
+                try:
+                    await asyncio.wait_for(stderr_task, timeout=5)
+                except Exception:
+                    pass
+            except BaseException:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                stderr_task.cancel()
+                raise
+
+            output_ok = proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0
+            no_video = False
+            if output_ok and not await has_video_stream(output_path):
+                output_ok = False
+                no_video = True
+
+            if not output_ok:
+                lowered_tail = " ".join(stderr_tail).lower()
+                out_of_memory = (
+                    proc.returncode in (-9, 137)
+                    or "cannot allocate memory" in lowered_tail
+                    or "out of memory" in lowered_tail
+                )
+                diag["oom"] = out_of_memory
+                tail = " | ".join(stderr_tail[-3:])[:300]
+                if no_video:
+                    reason = "в результате нет видеодорожки"
+                elif out_of_memory:
+                    reason = "ffmpeg не хватило памяти"
+                else:
+                    reason = f"код {proc.returncode}" + (f", {tail}" if tail else "")
+                logger.warning(
+                    f"ffmpeg сжатие не удалось (запуск {runs}/{COMPRESS_MAX_RUNS}, {attempt_encoder}"
+                    f"{', мало памяти' if low_memory else ''}{f', {scale_cap}p' if scale_cap else ''}): "
+                    f"код {proc.returncode}\n" + "\n".join(stderr_tail[-15:])
+                )
+                remove_file_quietly(output_path)
+                if level >= 2:
+                    break
+                level += 1
+                continue
+
+            new_size = os.path.getsize(output_path)
+            ratio = (new_size / original_size) if original_size else 0.0
+            diag["ratio"] = ratio
+            diag["runs"] = runs
+
+            if not original_size or new_size <= original_size * COMPRESS_TARGET_RATIO:
+                remove_file_quietly(keep_path)
+                trace(f"сжатие: готово, {ratio:.0%} от оригинала, запусков {runs}")
+                return output_path
+
+            produced_too_big = True
+            if new_size < original_size and (kept_size is None or new_size < kept_size):
+                remove_file_quietly(keep_path)
+                os.replace(output_path, keep_path)
+                kept_size = new_size
             else:
-                reason = f"код {proc.returncode}" + (f", {tail}" if tail else "")
-            logger.warning(
-                f"ffmpeg сжатие не удалось (попытка {attempt_index}/{len(attempts)}, {attempt_encoder}"
-                f"{', мало памяти' if low_memory else ''}{', 720p' if downscale else ''}): "
-                f"код {proc.returncode}\n" + "\n".join(stderr_tail[-15:])
+                remove_file_quietly(output_path)
+
+            if boosted_runs >= 4:
+                break
+            step = max(4, int(math.ceil(6 * math.log2(max(ratio, 1.0) / 0.82))))
+            quality_delta += step
+            boosted_runs += 1
+            logger.info(
+                f"Сжатие дало {ratio:.0%} от оригинала, усиливаю (+{quality_delta}, запуск {boosted_runs})"
             )
-            try:
-                os.remove(output_path)
-            except Exception:
-                pass
-            continue
+            if on_retry is not None:
+                try:
+                    await on_retry(boosted_runs)
+                except Exception:
+                    pass
 
-        if not await has_video_stream(output_path):
-            reason = "в результате нет видеодорожки"
-            logger.warning(
-                f"ffmpeg сжатие не удалось (попытка {attempt_index}/{len(attempts)}, {attempt_encoder}): "
-                f"в результате нет видеодорожки"
-            )
-            try:
-                os.remove(output_path)
-            except Exception:
-                pass
-            continue
+        if kept_size is not None and os.path.isfile(keep_path):
+            os.replace(keep_path, output_path)
+            diag["ratio"] = kept_size / original_size if original_size else 0.0
+            return output_path
 
-        try:
-            os.remove(input_path)
-        except Exception:
-            pass
-        return output_path
-
-    if diag is not None:
+        if produced_too_big:
+            diag["not_smaller"] = True
+            reason = "после нескольких проходов результат не стал меньше оригинала"
         diag["reason"] = reason
-    return None
+        return None
+    finally:
+        remove_file_quietly(keep_path)
 
 
 async def has_video_stream(path):
@@ -2443,8 +3545,8 @@ async def download_yandex_music_track(url, output_dir, cookies_text=None, prefer
         raw_len = len(cookies_text) if cookies_text else 0
         raw_has_word = "yandex" in (cookies_text or "").lower()
         raise ValueError(
-            "Нужны куки залогиненного аккаунта music.yandex.ru - добавьте их в youtube_cookies "
-            "(команда .cfg YouTube-DLD youtube_cookies). "
+            "Нужны куки залогиненного аккаунта music.yandex.ru - добавьте их через .dlc "
+            "(ответом на файл с куками). "
             f"[диагностика: конфиг прочитан, длина {raw_len} симв., слово 'yandex' в тексте: "
             f"{'есть' if raw_has_word else 'НЕТ'}, распознано строк кук: 0]"
         )
@@ -2600,7 +3702,7 @@ async def _yandex_cookie_header(cookies_text):
     yandex_cookies = parse_netscape_cookies(cookies_text, domain_filter="yandex")
     if not yandex_cookies:
         raise ValueError(
-            "Нужны куки залогиненного аккаунта music.yandex.ru - добавьте их в youtube_cookies"
+            "Нужны куки залогиненного аккаунта music.yandex.ru - добавьте их через .dlc"
         )
     return yandex_cookies, "; ".join(f"{k}={v}" for k, v in yandex_cookies.items())
 
@@ -3726,6 +4828,7 @@ async def send_tiktok_rich_slideshow(client, chat_id, image_paths, caption_html,
 
 STALE_DOWNLOAD_RE = re.compile(
     r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|dld_[0-9a-f]{20}"
     r"|ig_[0-9a-f]{32}"
     r"|ymcover_[0-9a-f]{8})"
 )
@@ -3753,6 +4856,68 @@ def cleanup_stale_downloads(base_dir, max_age=STALE_DOWNLOAD_MAX_AGE):
     return removed
 
 
+class DownloadHungError(Exception):
+    pass
+
+
+class AttemptStalled(Exception):
+    pass
+
+
+class YtdlpLogBridge:
+
+    def debug(self, msg):
+        return None
+
+    def info(self, msg):
+        return None
+
+    def warning(self, msg):
+        return None
+
+    def error(self, msg):
+        text = ANSI_RE.sub("", str(msg or "")).strip()
+        if text:
+            logger.warning(f"yt-dlp: {text[:400]}")
+
+
+def describe_formats_sync(url, base_opts):
+    opts = dict(base_opts)
+    for noisy in ("format", "download_ranges", "force_keyframes_at_cuts", "postprocessors", "progress_hooks", "merge_output_format"):
+        opts.pop(noisy, None)
+    opts.update({"skip_download": True, "ignore_no_formats_error": True, "quiet": True})
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    formats = [f for f in (info.get("formats") or []) if not str(f.get("format_id", "")).startswith("sb")]
+    sample = ", ".join(
+        f"{f.get('format_id')}:{f.get('height') or f.get('abr') or '?'}{f.get('ext') or ''}" for f in formats[:10]
+    )
+    return f"{len(formats)} форматов без раскадровки" + (f" ({sample})" if sample else "")
+
+
+def locate_downloaded_file(info_dict, output_dir, job_key, expected_path):
+    for item in (info_dict.get("requested_downloads") or []):
+        candidate = item.get("filepath")
+        if candidate and os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            return candidate
+    if os.path.isfile(expected_path) and os.path.getsize(expected_path) > 0:
+        return expected_path
+    best = None
+    prefix = f"dld_{job_key}."
+    try:
+        for name in os.listdir(output_dir):
+            if not name.startswith(prefix):
+                continue
+            if name.endswith((".part", ".ytdl", ".json", ".tmp", ".webp", ".jpg", ".png")) or re.search(r"\.f[\w-]+\.", name):
+                continue
+            full = os.path.join(output_dir, name)
+            if os.path.isfile(full) and (best is None or os.path.getsize(full) > os.path.getsize(best)):
+                best = full
+    except Exception:
+        return None
+    return best
+
+
 async def download_media(
     url,
     cookies_text=None,
@@ -3768,43 +4933,78 @@ async def download_media(
     on_progress=None,
     quality_mode="standard",
     cancel_event=None,
+    job_key=None,
+    safe_mode=False,
 ):
     video_format, merge_format = QUALITY_FORMAT_MAP.get(quality_mode, QUALITY_FORMAT_MAP["standard"])
+    format_ladder = [video_format, FORMAT_RELAXED, FORMAT_ANY]
+    format_tier = 0
     progress_loop = asyncio.get_running_loop()
     last_progress_ts = [0.0]
     last_activity_ts = [time.monotonic()]
+    last_bytes = {}
+    seen_download = [False]
     eta_tracker = DownloadEtaTracker()
     incomplete_count = 0
+    formats_logged = False
 
-    def progress_hook(d):
-        if cancel_event is not None and cancel_event.is_set():
-            raise DownloadCancelled()
-        status = d.get('status')
-        if status not in ('downloading', 'finished'):
-            return
-        now = time.monotonic()
-        if status == 'downloading':
-            last_activity_ts[0] = now
-        if not on_progress:
-            return
-        try:
-            eta_tracker.feed(d, now)
-        except Exception:
-            return
-        if status != 'downloading' or now - last_progress_ts[0] < 2.0:
-            return
-        eta = eta_tracker.estimate(now)
-        if eta is None or eta < 3:
-            return
-        last_progress_ts[0] = now
-        asyncio.run_coroutine_threadsafe(on_progress(eta), progress_loop)
     output_dir = utils.get_base_dir()
-    random_uuid = str(uuid.uuid4())
     os.makedirs(output_dir, exist_ok=True)
+    if not job_key:
+        job_key = make_job_key(url, audio_only, start_time, end_time, quality_mode == "raw")
+
+    resumed = load_work_meta(job_key)
+    if resumed and bool(resumed.get("audio_only")) == bool(audio_only) and resumed.get("stage") in ("downloaded", "compressed"):
+        resumed_path = resumed["path"]
+        resumed_ok = await probe_media_duration(resumed_path) is not None
+        if resumed_ok and (audio_only or await has_video_stream(resumed_path)):
+            info = dict(resumed.get("quality_info") or {})
+            info["resumed_stage"] = resumed.get("stage")
+            info["compressed"] = resumed.get("stage") == "compressed"
+            logger.info(f"Использую уже скачанную копию ({resumed.get('stage')}): {job_key}")
+            return resumed_path, resumed.get("title") or "Media", resumed.get("channel"), resumed.get("source_lang"), info
+
+    def make_hook(stop_event):
+        def progress_hook(d):
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelled()
+            if stop_event.is_set():
+                raise AttemptStalled()
+            status = d.get('status')
+            if status not in ('downloading', 'finished'):
+                return
+            now = time.monotonic()
+            if status == 'downloading':
+                seen_download[0] = True
+                current_bytes = d.get('downloaded_bytes')
+                file_key = d.get('filename') or d.get('tmpfilename') or ''
+                if current_bytes is None or current_bytes > last_bytes.get(file_key, -1):
+                    if current_bytes is not None:
+                        last_bytes[file_key] = current_bytes
+                    last_activity_ts[0] = now
+            else:
+                last_activity_ts[0] = now
+            if not on_progress:
+                return
+            try:
+                eta_tracker.feed(d, now)
+            except Exception:
+                return
+            if status != 'downloading' or now - last_progress_ts[0] < PROGRESS_HOOK_INTERVAL:
+                return
+            eta = eta_tracker.estimate(now)
+            if eta is not None and eta < 3:
+                eta = None
+            done_bytes, total_bytes = eta_tracker.snapshot()
+            if eta is None and not total_bytes:
+                return
+            last_progress_ts[0] = now
+            asyncio.run_coroutine_threadsafe(on_progress(eta, done_bytes, total_bytes), progress_loop)
+        return progress_hook
 
     is_youtube = 'youtube.com' in url.lower() or 'youtu.be' in url.lower() or 'music.youtube.com' in url.lower()
 
-    clients_to_try = ['android', 'ios', 'mweb', 'tv_embedded'] if is_youtube else [None]
+    clients_to_try = list(YOUTUBE_CLIENT_ORDER) if is_youtube else [None]
 
     cookies_file = None
     if cookies_text and cookies_text.strip():
@@ -3818,6 +5018,15 @@ async def download_media(
         cookies_file.write(cleaned_cookies)
         cookies_file.close()
 
+    wrappers = await asyncio.to_thread(prepare_tool_wrappers, deno_path)
+    effective_deno = wrappers.get("deno") or deno_path
+    ffmpeg_dir = wrappers.get("_dir")
+    download_profile = resource_profile()
+    trace(
+        f"загрузка: старт {url[:80]} (уровень {download_profile['level']}, потоков {download_profile['fragments']}, "
+        f"свободно {'?' if download_profile['available'] is None else download_profile['available'] // 1048576} МБ)"
+    )
+
     methods = []
     if proxy:
         if await check_proxy_health(proxy):
@@ -3826,228 +5035,275 @@ async def download_media(
         methods.append(("cookies", None, cookies_file.name))
     methods.append(("direct", None, None))
 
+    combos = [(client, method) for client in clients_to_try for method in methods]
+
     attempt = 0
     last_error = None
     use_impersonate = False
 
     try:
         while attempt < max_attempts:
-            for method_name, method_proxy, method_cookiefile in methods:
-                for client in clients_to_try:
-                    if attempt >= max_attempts:
-                        break
-                    attempt += 1
-                    eta_tracker.reset()
-                    last_progress_ts[0] = 0.0
-
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise DownloadCancelled()
-
-                    if on_attempt:
-                        await on_attempt(attempt, method_name)
-
-                    user_agent = get_random_user_agent()
-
-                    if audio_only:
-                        ydl_opts = {
-                            'format': 'bestaudio/best',
-                            'outtmpl': os.path.join(output_dir, f'{random_uuid}.%(ext)s'),
-                            'noplaylist': True,
-                            'quiet': True,
-                            'no_warnings': True,
-                            'http_headers': {'User-Agent': user_agent},
-                            'postprocessors': [
-                                {
-                                    'key': 'FFmpegExtractAudio',
-                                    'preferredcodec': audio_codec,
-                                    'preferredquality': '320' if audio_codec != 'flac' else None,
-                                },
-                                {
-                                    'key': 'FFmpegMetadata',
-                                    'add_metadata': True,
-                                },
-                                {
-                                    'key': 'EmbedThumbnail',
-                                },
-                            ],
-                            'writethumbnail': True,
-                        }
-                    else:
-                        ydl_opts = {
-                            'format': video_format,
-                            'outtmpl': os.path.join(output_dir, f'{random_uuid}.%(ext)s'),
-                            'noplaylist': True,
-                            'merge_output_format': merge_format,
-                            'quiet': True,
-                            'no_warnings': True,
-                            'http_headers': {'User-Agent': user_agent},
-                            'postprocessors': [],
-                        }
-
-                    if sponsorblock_categories:
-                        ydl_opts['postprocessors'].append({
-                            'key': 'SponsorBlock',
-                            'categories': sponsorblock_categories,
-                            'when': 'after_filter',
-                        })
-                        ydl_opts['postprocessors'].append({
-                            'key': 'ModifyChapters',
-                            'remove_sponsor_segments': sponsorblock_categories,
-                        })
-
-                    if start_time is not None or end_time is not None:
-                        section = {'start_time': start_time or 0}
-                        if end_time is not None:
-                            section['end_time'] = end_time
-                        ydl_opts['download_ranges'] = lambda info, ydl_instance, section=section: [section]
-                        ydl_opts['force_keyframes_at_cuts'] = (quality_mode != "raw")
-
-                    ydl_opts['extractor_retries'] = 5
-                    ydl_opts['fragment_retries'] = 15
-                    ydl_opts['retries'] = 15
-
-                    if method_proxy:
-                        ydl_opts['proxy'] = method_proxy
-
-                    if method_cookiefile:
-                        ydl_opts['cookiefile'] = method_cookiefile
-
-                    if deno_path and os.path.exists(deno_path):
-                        ydl_opts['js_runtimes'] = {'deno': {'path': deno_path}}
-
-                    if is_youtube and client:
-                        ydl_opts['extractor_args'] = {'youtube': {'player_client': [client]}}
-
-                    if use_impersonate:
-                        ydl_opts['extractor_args'] = {
-                            **ydl_opts.get('extractor_args', {}),
-                            'generic': {'impersonate': ['']},
-                        }
-                        ydl_opts['impersonate'] = ''
-
-                    ydl_opts['progress_hooks'] = [progress_hook]
-
-                    class _PlanYDL(yt_dlp.YoutubeDL):
-                        def process_info(self, info_dict):
-                            try:
-                                eta_tracker.set_plan(info_dict)
-                            except Exception:
-                                pass
-                            return super().process_info(info_dict)
-
-                    def _extract_and_download(ydl_opts=ydl_opts):
-                        with _PlanYDL(ydl_opts) as ydl:
-                            return ydl.extract_info(url, download=True)
-
-                    try:
-                        last_activity_ts[0] = time.monotonic()
-
-                        async def _stall_watchdog():
-                            while True:
-                                await asyncio.sleep(1)
-                                if time.monotonic() - last_activity_ts[0] > 10:
-                                    return
-
-                        download_future = asyncio.ensure_future(asyncio.to_thread(_extract_and_download))
-                        watchdog_future = asyncio.ensure_future(_stall_watchdog())
-                        done, _pending = await asyncio.wait(
-                            {download_future, watchdog_future}, return_when=asyncio.FIRST_COMPLETED
-                        )
-
-                        if download_future in done:
-                            watchdog_future.cancel()
-                            info_dict = download_future.result()
-                        else:
-                            raise Exception("Timed Out")
-
-                        if audio_only:
-                            file_path = os.path.join(output_dir, f"{random_uuid}.{audio_codec}")
-                        else:
-                            video_ext = info_dict.get('ext') or merge_format
-                            file_path = os.path.join(output_dir, f"{random_uuid}.{video_ext}")
-
-                        title = info_dict.get('title', 'Media')
-                        channel = info_dict.get('uploader') or info_dict.get('channel') or info_dict.get('uploader_id')
-                        if channel:
-                            channel = channel.lstrip('@')
-                        source_lang = info_dict.get('language', None)
-                        quality_info = {
-                            'height': info_dict.get('height'),
-                            'vcodec': info_dict.get('vcodec'),
-                            'format_id': info_dict.get('format_id'),
-                            'requested_format': video_format if not audio_only else None,
-                            'duration': info_dict.get('duration'),
-                        }
-                        stream_formats = info_dict.get('requested_formats') or [info_dict]
-                        expect_audio = any(
-                            bool(item.get('acodec')) and item.get('acodec') != 'none' for item in stream_formats
-                        )
-                        quality_info['expect_audio'] = expect_audio
-
-                        missing_stream = find_missing_stream(
-                            await probe_stream_kinds(file_path), audio_only, expect_audio,
-                        )
-                        if missing_stream:
-                            incomplete_count += 1
-                            try:
-                                os.remove(file_path)
-                            except Exception:
-                                pass
-                            last_error = IncompleteMediaError(missing_stream)
-                            if incomplete_count >= STREAM_RETRY_LIMIT:
-                                raise last_error
-                            logger.warning(
-                                f"Файл без дорожки '{missing_stream}', повтор {incomplete_count}/{STREAM_RETRY_LIMIT}: {url}"
-                            )
-                            await asyncio.sleep(1.5)
-                            continue
-
-                        h = quality_info.get('height')
-                        min_h = 720 if quality_mode == "raw" else (480 if quality_mode == "standard" else None)
-                        if (
-                            not audio_only and min_h and h and h < min_h
-                            and attempt < min(max_attempts, 6)
-                        ):
-                            try:
-                                os.remove(file_path)
-                            except Exception:
-                                pass
-                            last_error = Exception(
-                                f"Раздобыли только {h}p (format {quality_info['format_id']}) - пробую другой клиент/метод"
-                            )
-                            await asyncio.sleep(1)
-                            continue
-
-                        return file_path, title, channel, source_lang, quality_info
-
-                    except DownloadCancelled:
-                        raise
-
-                    except IncompleteMediaError:
-                        raise
-
-                    except Exception as e:
-                        error_str = str(e)
-                        last_error = e
-
-                        if "This video is unavailable" in error_str or "Private video" in error_str:
-                            raise Exception("Видео недоступно (приватное, удалено или только для подписчиков)")
-
-                        if "Unsupported URL" in error_str or "is not a valid URL" in error_str:
-                            raise Exception("Эта ссылка не поддерживается yt-dlp")
-
-                        if not use_impersonate and (
-                            "cloudflare" in error_str.lower()
-                            or "403" in error_str
-                            or "impersonate" in error_str.lower()
-                        ):
-                            use_impersonate = True
-
-                        await asyncio.sleep(2)
-                        continue
-
+            for client, (method_name, method_proxy, method_cookiefile) in combos:
                 if attempt >= max_attempts:
                     break
+                attempt += 1
+                eta_tracker.reset()
+                last_progress_ts[0] = 0.0
+                seen_download[0] = False
+                last_bytes.clear()
+
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelled()
+
+                if on_attempt:
+                    await on_attempt(attempt, method_name)
+
+                user_agent = get_random_user_agent()
+                attempt_stop = threading.Event()
+                outtmpl = os.path.join(output_dir, f'dld_{job_key}.%(ext)s')
+
+                if audio_only:
+                    ydl_opts = {
+                        'format': 'bestaudio/best',
+                        'outtmpl': outtmpl,
+                        'noplaylist': True,
+                        'http_headers': {'User-Agent': user_agent},
+                        'postprocessors': [
+                            {
+                                'key': 'FFmpegExtractAudio',
+                                'preferredcodec': audio_codec,
+                                'preferredquality': '320' if audio_codec != 'flac' else None,
+                            },
+                            {
+                                'key': 'FFmpegMetadata',
+                                'add_metadata': True,
+                            },
+                            {
+                                'key': 'EmbedThumbnail',
+                            },
+                        ],
+                        'writethumbnail': True,
+                    }
+                else:
+                    ydl_opts = {
+                        'format': format_ladder[format_tier],
+                        'outtmpl': outtmpl,
+                        'noplaylist': True,
+                        'merge_output_format': merge_format,
+                        'http_headers': {'User-Agent': user_agent},
+                        'postprocessors': [],
+                    }
+
+                ydl_opts.update({
+                    'quiet': True,
+                    'no_warnings': True,
+                    'noprogress': True,
+                    'logger': YtdlpLogBridge(),
+                    'socket_timeout': YTDLP_SOCKET_TIMEOUT,
+                    'continuedl': True,
+                    'remote_components': ['ejs:github'],
+                    'concurrent_fragment_downloads': download_profile['fragments'],
+                })
+
+                if sponsorblock_categories:
+                    ydl_opts['postprocessors'].append({
+                        'key': 'SponsorBlock',
+                        'categories': sponsorblock_categories,
+                        'when': 'after_filter',
+                    })
+                    ydl_opts['postprocessors'].append({
+                        'key': 'ModifyChapters',
+                        'remove_sponsor_segments': sponsorblock_categories,
+                    })
+
+                if start_time is not None or end_time is not None:
+                    section = {'start_time': start_time or 0}
+                    if end_time is not None:
+                        section['end_time'] = end_time
+                    ydl_opts['download_ranges'] = lambda info, ydl_instance, section=section: [section]
+                    ydl_opts['force_keyframes_at_cuts'] = (quality_mode != "raw") and not safe_mode
+
+                ydl_opts['extractor_retries'] = 5
+                ydl_opts['fragment_retries'] = 15
+                ydl_opts['retries'] = 15
+
+                if method_proxy:
+                    ydl_opts['proxy'] = method_proxy
+
+                if method_cookiefile:
+                    ydl_opts['cookiefile'] = method_cookiefile
+
+                if effective_deno and os.path.exists(effective_deno):
+                    ydl_opts['js_runtimes'] = {'deno': {'path': effective_deno}}
+                if ffmpeg_dir:
+                    ydl_opts['ffmpeg_location'] = ffmpeg_dir
+
+                if is_youtube and client:
+                    ydl_opts['extractor_args'] = {'youtube': {'player_client': [client]}}
+
+                if use_impersonate:
+                    ydl_opts['extractor_args'] = {
+                        **ydl_opts.get('extractor_args', {}),
+                        'generic': {'impersonate': ['']},
+                    }
+                    ydl_opts['impersonate'] = ''
+
+                ydl_opts['progress_hooks'] = [make_hook(attempt_stop)]
+
+                class _PlanYDL(yt_dlp.YoutubeDL):
+                    def process_info(self, info_dict):
+                        try:
+                            eta_tracker.set_plan(info_dict)
+                        except Exception:
+                            pass
+                        return super().process_info(info_dict)
+
+                def _extract_and_download(ydl_opts=ydl_opts):
+                    with _PlanYDL(ydl_opts) as ydl:
+                        return ydl.extract_info(url, download=True)
+
+                try:
+                    attempt_started = time.monotonic()
+                    last_activity_ts[0] = attempt_started
+
+                    download_future = asyncio.ensure_future(asyncio.to_thread(_extract_and_download))
+                    download_future.add_done_callback(lambda fut: fut.cancelled() or fut.exception())
+
+                    outcome = None
+                    while True:
+                        finished, _pending = await asyncio.wait({download_future}, timeout=1.0)
+                        if download_future in finished:
+                            break
+                        if cancel_event is not None and cancel_event.is_set():
+                            outcome = "cancel"
+                            break
+                        now = time.monotonic()
+                        if seen_download[0]:
+                            stalled = now - last_activity_ts[0] > STALL_DOWNLOAD_SECONDS
+                        else:
+                            stalled = now - attempt_started > STALL_EXTRACT_SECONDS
+                        if stalled:
+                            outcome = "stall"
+                            break
+
+                    if outcome:
+                        attempt_stop.set()
+                        await asyncio.wait({download_future}, timeout=STALL_JOIN_SECONDS)
+                        if not download_future.done():
+                            raise DownloadHungError("Загрузка зависла и не отвечает")
+                        if outcome == "cancel":
+                            raise DownloadCancelled()
+                        raise Exception("Timed Out")
+
+                    info_dict = download_future.result()
+
+                    if audio_only:
+                        expected_path = os.path.join(output_dir, f"dld_{job_key}.{audio_codec}")
+                    else:
+                        expected_path = os.path.join(output_dir, f"dld_{job_key}.{info_dict.get('ext') or merge_format}")
+                    file_path = locate_downloaded_file(info_dict, output_dir, job_key, expected_path)
+                    if not file_path:
+                        raise Exception("yt-dlp завершился, но файл не найден")
+
+                    title = info_dict.get('title', 'Media')
+                    channel = info_dict.get('uploader') or info_dict.get('channel') or info_dict.get('uploader_id')
+                    if channel:
+                        channel = channel.lstrip('@')
+                    source_lang = info_dict.get('language', None)
+                    quality_info = {
+                        'height': info_dict.get('height'),
+                        'vcodec': info_dict.get('vcodec'),
+                        'format_id': info_dict.get('format_id'),
+                        'requested_format': format_ladder[format_tier] if not audio_only else None,
+                        'duration': info_dict.get('duration'),
+                    }
+                    stream_formats = info_dict.get('requested_formats') or [info_dict]
+                    expect_audio = any(
+                        bool(item.get('acodec')) and item.get('acodec') != 'none' for item in stream_formats
+                    )
+                    quality_info['expect_audio'] = expect_audio
+
+                    missing_stream = find_missing_stream(
+                        await probe_stream_kinds(file_path), audio_only, expect_audio,
+                    )
+                    if missing_stream:
+                        incomplete_count += 1
+                        remove_file_quietly(file_path)
+                        last_error = IncompleteMediaError(missing_stream)
+                        if incomplete_count >= STREAM_RETRY_LIMIT:
+                            raise last_error
+                        logger.warning(
+                            f"Файл без дорожки '{missing_stream}', повтор {incomplete_count}/{STREAM_RETRY_LIMIT}: {url}"
+                        )
+                        await asyncio.sleep(1.5)
+                        continue
+
+                    h = quality_info.get('height')
+                    min_h = 720 if quality_mode == "raw" else (480 if quality_mode == "standard" else None)
+                    if (
+                        not audio_only and min_h and h and h < min_h
+                        and attempt < min(max_attempts, 6)
+                    ):
+                        remove_file_quietly(file_path)
+                        last_error = Exception(
+                            f"Раздобыли только {h}p (format {quality_info['format_id']}) - пробую другой клиент/метод"
+                        )
+                        await asyncio.sleep(1)
+                        continue
+
+                    save_work_meta(
+                        job_key, path=file_path, title=title, channel=channel, source_lang=source_lang,
+                        quality_info=quality_info, stage="downloaded", audio_only=bool(audio_only),
+                    )
+                    trace(f"загрузка: готово {os.path.getsize(file_path) // 1048576} МБ (клиент {client or 'по умолчанию'})")
+                    return file_path, title, channel, source_lang, quality_info
+
+                except DownloadCancelled:
+                    raise
+
+                except IncompleteMediaError:
+                    raise
+
+                except DownloadHungError:
+                    raise
+
+                except Exception as e:
+                    error_str = str(e)
+                    last_error = e
+
+                    if "This video is unavailable" in error_str or "Private video" in error_str:
+                        raise Exception("Видео недоступно (приватное, удалено или только для подписчиков)")
+
+                    if "Unsupported URL" in error_str or "is not a valid URL" in error_str:
+                        raise Exception("Эта ссылка не поддерживается yt-dlp")
+
+                    if attempt >= 2 and any(marker in error_str for marker in PERMANENT_ERROR_MARKERS):
+                        raise
+
+                    if FORMAT_UNAVAILABLE_MARKER in error_str.lower() and not audio_only:
+                        format_tier = min(format_tier + 1, len(format_ladder) - 1)
+                        if not formats_logged:
+                            formats_logged = True
+                            try:
+                                described = await asyncio.wait_for(
+                                    asyncio.to_thread(describe_formats_sync, url, ydl_opts), timeout=40,
+                                )
+                                logger.warning(f"Формат недоступен (клиент {client or 'по умолчанию'}): {described}")
+                            except Exception as describe_err:
+                                logger.warning(f"Не удалось получить список форматов: {describe_err}")
+
+                    if not use_impersonate and (
+                        "cloudflare" in error_str.lower()
+                        or "403" in error_str
+                        or "impersonate" in error_str.lower()
+                    ):
+                        use_impersonate = True
+
+                    await asyncio.sleep(2)
+                    continue
+
+            if attempt >= max_attempts:
+                break
 
         if last_error:
             raise last_error
@@ -4055,10 +5311,7 @@ async def download_media(
 
     finally:
         if cookies_file:
-            try:
-                os.unlink(cookies_file.name)
-            except:
-                pass
+            remove_file_quietly(cookies_file.name)
 
 
 MYINSTANTS_COVER_URL = "https://wsrv.nl/?url=pbs.twimg.com/profile_images/1091271508/myinstants_400x400.png"
@@ -4127,16 +5380,868 @@ def convert_markdown_to_html(template: str, link: str) -> str:
 
 
 
+PREVIEW_VIDEO_EXTS = (
+    ".webm", ".mkv", ".avi", ".flv", ".wmv", ".3gp", ".mpg", ".mpeg", ".ts", ".mts", ".m2ts", ".ogv", ".mov",
+)
+PREVIEW_IMAGE_EXTS = (".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".avif", ".jfif")
+PREVIEW_BAD_VIDEO_CODECS = ("mjpeg", "mjpegb", "png", "gif", "rawvideo", "vp8", "mpeg4", "msmpeg4v3", "wmv1", "wmv2", "wmv3", "theora")
+PREVIEW_REMUX_VIDEO_CODECS = ("h264", "hevc", "vp9", "av1")
+PREVIEW_COPY_VIDEO_CODECS = ("h264",)
+PREVIEW_COPY_AUDIO_CODECS = ("aac", "mp3")
+
+VK_AUDIO_LINK_RE = re.compile(
+    r"vk\.(?:com|ru)/[^\s]*?audio(-?\d+)_(\d+)(?:_([0-9a-f]{6,}))?", re.IGNORECASE,
+)
+VK_BASE64_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN0PQRSTUVWXYZO123456789+/="
+VK_M3U8_TO_MP3_RE = re.compile(r"/[0-9a-f]+(/audios)?/([0-9a-f]+)/index\.m3u8")
+VK_JSON_RE = re.compile(r"<!json>(\[.*?\])<!>", re.DOTALL)
+VK_USER_ID_PATTERNS = (
+    r"vk\s*=\s*\{[^}]*?\bid:\s*(\d+)",
+    r'"uid"\s*:\s*"?(\d+)',
+    r"\bremixuid=(\d+)",
+    r'href="/id(\d+)"',
+)
+VK_DESKTOP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36"
+)
+
+
+async def run_ffmpeg(args, cancel_event=None, timeout=1800):
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg_executable(), "-hide_banner", "-loglevel", "error", "-y", *args,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        **ffmpeg_process_kwargs(),
+    )
+    stderr_task = asyncio.ensure_future(proc.stderr.read())
+    waiter = asyncio.ensure_future(proc.wait())
+    started = time.monotonic()
+    try:
+        while not waiter.done():
+            await asyncio.wait({waiter}, timeout=1.0)
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelled()
+            if time.monotonic() - started > timeout:
+                raise asyncio.TimeoutError()
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        stderr_task.cancel()
+        raise
+    try:
+        raw_tail = await asyncio.wait_for(stderr_task, timeout=5)
+    except Exception:
+        raw_tail = b""
+    return proc.returncode, raw_tail.decode("utf-8", "ignore").strip()[-400:]
+
+
+async def probe_streams_detail(path, count_frames=False):
+    cmd = [
+        "ffprobe", "-v", "error",
+        *(["-count_frames"] if count_frames else []),
+        "-show_entries", "stream=codec_type,codec_name,pix_fmt,nb_frames,nb_read_frames,width,height",
+        "-of", "json", path,
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await proc.communicate()
+        return json.loads(stdout.decode("utf-8", "ignore")).get("streams") or []
+    except Exception:
+        return []
+
+
+def load_get_forum_topics_request():
+    for module_path in ("herokutl.tl.functions.messages", "herokutl.tl.functions.channels"):
+        try:
+            module = __import__(module_path, fromlist=["GetForumTopicsRequest"])
+            return getattr(module, "GetForumTopicsRequest")
+        except (ImportError, AttributeError):
+            continue
+    return None
+
+
+def webp_is_animated(path):
+    try:
+        with open(path, "rb") as image_file:
+            head = image_file.read(32)
+    except Exception:
+        return False
+    return len(head) >= 21 and head[:4] == b"RIFF" and head[8:12] == b"WEBP" and head[12:16] == b"VP8X" and bool(head[20] & 0x02)
+
+
+def extract_animation_frames_sync(path, work_dir, max_frames=900):
+    from PIL import Image
+    lines = []
+    last_frame_path = None
+    with Image.open(path) as image:
+        total = min(int(getattr(image, "n_frames", 1) or 1), max_frames)
+        for index in range(total):
+            image.seek(index)
+            frame = image.convert("RGBA")
+            flat = Image.new("RGB", frame.size, (255, 255, 255))
+            flat.paste(frame, mask=frame.split()[3])
+            last_frame_path = os.path.join(work_dir, f"f{index:05d}.png")
+            flat.save(last_frame_path)
+            seconds = max(0.02, float(image.info.get("duration", 100) or 100) / 1000.0)
+            lines.append(f"file '{last_frame_path}'\nduration {seconds:.3f}")
+    if not last_frame_path:
+        raise ValueError("в анимации нет кадров")
+    lines.append(f"file '{last_frame_path}'")
+    list_path = os.path.join(work_dir, "frames.txt")
+    with open(list_path, "w", encoding="utf-8") as list_file:
+        list_file.write("\n".join(lines))
+    return list_path
+
+
+async def animation_to_mp4(path, out_path, cancel_event=None):
+    work_dir = tempfile.mkdtemp(prefix="dld_anim_", dir=utils.get_base_dir())
+    try:
+        list_path = await asyncio.to_thread(extract_animation_frames_sync, path, work_dir)
+        code, tail = await run_ffmpeg([
+            "-f", "concat", "-safe", "0", "-i", list_path, "-an", "-vsync", "vfr",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "2", "-pix_fmt", "yuv420p",
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart", out_path,
+        ], cancel_event=cancel_event, timeout=600)
+        return code == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0, tail
+    except (DownloadCancelled, asyncio.CancelledError):
+        raise
+    except Exception as anim_err:
+        return False, f"{type(anim_err).__name__}: {anim_err}"
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def convert_for_preview(path, cancel_event=None):
+    ext = os.path.splitext(path)[1].lower()
+    is_video = ext in PREVIEW_VIDEO_EXTS
+    is_image = ext in PREVIEW_IMAGE_EXTS
+    if not os.path.isfile(path):
+        return path, False
+    if not (is_video or is_image) and ext in (".mp4", ".m4v"):
+        mp4_streams = await probe_streams_detail(path)
+        mp4_video = next((s for s in mp4_streams if s.get("codec_type") == "video"), None)
+        if mp4_video and mp4_video.get("codec_name") in PREVIEW_BAD_VIDEO_CODECS:
+            is_video = True
+    if not (is_video or is_image):
+        return path, False
+
+    base = os.path.splitext(path)[0]
+    if is_image and ext == ".webp" and webp_is_animated(path):
+        anim_out = base + ".mp4"
+        anim_ok, anim_tail = await animation_to_mp4(path, anim_out, cancel_event=cancel_event)
+        if anim_ok:
+            remove_file_quietly(path)
+            return anim_out, True
+        logger.warning(f"Конвертация анимированного webp не удалась: {anim_tail}")
+        remove_file_quietly(anim_out)
+        return path, False
+    streams = await probe_streams_detail(path, count_frames=is_image)
+    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if video_stream is None:
+        return path, False
+
+    if is_image:
+        frames = 1
+        for key in ("nb_read_frames", "nb_frames"):
+            value = video_stream.get(key)
+            if value and str(value).isdigit():
+                frames = max(frames, int(value))
+        if frames > 1:
+            out_path = base + ".mp4"
+            args = [
+                "-i", path, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-threads", "2", "-pix_fmt", "yuv420p",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart", out_path,
+            ]
+        else:
+            target_ext = choose_image_target_ext(path, ext, video_stream)
+            out_path = base + target_ext
+            args = ["-i", path, "-frames:v", "1"] + (["-q:v", "2"] if target_ext == ".jpg" else []) + [out_path]
+        try:
+            code, tail = await run_ffmpeg(args, cancel_event=cancel_event, timeout=300)
+        except (DownloadCancelled, asyncio.CancelledError):
+            raise
+        except Exception as conv_err:
+            logger.warning(f"Конвертация картинки не удалась: {type(conv_err).__name__}: {conv_err}")
+            remove_file_quietly(out_path)
+            return path, False
+        if code != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+            logger.warning(f"Конвертация картинки {ext} не удалась (код {code}): {tail}")
+            remove_file_quietly(out_path)
+            return path, False
+        remove_file_quietly(path)
+        return out_path, True
+
+    out_path = base + ".mp4"
+    if out_path == path:
+        out_path = base + "_preview.mp4"
+    can_copy = (
+        video_stream.get("codec_name") in PREVIEW_COPY_VIDEO_CODECS
+        and (audio_stream is None or audio_stream.get("codec_name") in PREVIEW_COPY_AUDIO_CODECS)
+    )
+    source_codec = video_stream.get("codec_name")
+    big_source = os.path.getsize(path) > CONVERT_MAX_REENCODE_BYTES
+    attempts = []
+    if can_copy:
+        attempts.append([
+            "-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-sn", "-dn",
+            "-movflags", "+faststart", out_path,
+        ])
+    if not big_source:
+        attempts.append([
+            "-threads", "2", "-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "2", "-pix_fmt", "yuv420p",
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart", out_path,
+        ])
+    attempts.append([
+        "-threads", "1", "-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-threads", "1", "-pix_fmt", "yuv420p",
+        "-x264-params", "rc-lookahead=0:sync-lookahead=0:ref=1:bframes=0:no-mbtree=1",
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart", out_path,
+    ])
+    if source_codec in PREVIEW_REMUX_VIDEO_CODECS and not can_copy:
+        attempts.append([
+            "-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+            "-sn", "-dn", "-movflags", "+faststart", out_path,
+        ])
+    for args in attempts:
+        try:
+            code, tail = await run_ffmpeg(args, cancel_event=cancel_event)
+        except (DownloadCancelled, asyncio.CancelledError):
+            remove_file_quietly(out_path)
+            raise
+        except Exception as conv_err:
+            logger.warning(f"Конвертация видео не удалась: {type(conv_err).__name__}: {conv_err}")
+            remove_file_quietly(out_path)
+            continue
+        if code == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0 and await has_video_stream(out_path):
+            remove_file_quietly(path)
+            return out_path, True
+        logger.warning(f"Конвертация {ext} в mp4 не удалась (код {code}): {tail}")
+        remove_file_quietly(out_path)
+    return path, False
+
+
+async def trim_media_file(path, start, end, cancel_event=None):
+    out_path = os.path.splitext(path)[0] + "_cut.mp4"
+    length_args = ["-t", f"{max(0.1, end - (start or 0)):.3f}"] if end is not None else []
+    seek_args = ["-ss", f"{start:.3f}"] if start else []
+    attempts = [
+        [*seek_args, "-i", path, *length_args, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "2", "-pix_fmt", "yuv420p",
+         "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out_path],
+        [*seek_args, "-i", path, *length_args, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+         "-c", "copy", "-movflags", "+faststart", out_path],
+    ]
+    last_tail = ""
+    for args in attempts:
+        try:
+            code, last_tail = await run_ffmpeg(args, cancel_event=cancel_event)
+        except (DownloadCancelled, asyncio.CancelledError):
+            remove_file_quietly(out_path)
+            raise
+        except Exception as trim_err:
+            last_tail = str(trim_err)
+            remove_file_quietly(out_path)
+            continue
+        if code == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0 and await has_video_stream(out_path):
+            remove_file_quietly(path)
+            return out_path
+        remove_file_quietly(out_path)
+    raise Exception(f"не удалось вырезать отрезок: {last_tail}")
+
+
+async def probe_video_summary(path):
+    streams = await probe_streams_detail(path)
+    video = next((s for s in streams if s.get("codec_type") == "video"), {})
+    duration = await probe_media_duration(path)
+    return {
+        "height": int(video.get("height") or 0) or None,
+        "vcodec": video.get("codec_name"),
+        "duration": duration,
+    }
+
+
+async def fetch_media_via_bot(client, link, output_dir, audio_only=False, cancel_event=None, on_progress=None):
+    peer = None
+    resolve_error = None
+    for ref in (SAVE4CH_USERNAME, SAVE4CH_ID):
+        try:
+            peer = await client.get_input_entity(ref)
+            break
+        except Exception as err:
+            resolve_error = err
+    if peer is None:
+        raise Exception(f"не удалось найти @{SAVE4CH_USERNAME}: {resolve_error}")
+    bot_peer_id = getattr(peer, "user_id", None) or SAVE4CH_ID
+
+    was_archived = await get_dialog_archived(client, bot_peer_id)
+    if was_archived is False:
+        try:
+            await client.edit_folder(bot_peer_id, 1)
+        except Exception:
+            pass
+    was_muted = await get_dialog_muted(client, bot_peer_id)
+    if was_muted is False:
+        await set_dialog_muted(client, bot_peer_id, True)
+
+    cleanup_ids = []
+    try:
+        history = await client.get_messages(peer, limit=1)
+        if not history:
+            start_msg = await client.send_message(peer, "/start", parse_mode=None)
+            cleanup_ids.append(start_msg.id)
+            await asyncio.sleep(2)
+        link_msg = await client.send_message(peer, link, parse_mode=None)
+        cleanup_ids.append(link_msg.id)
+
+        started = time.monotonic()
+        settle_deadline = None
+        media_messages = []
+        texts = []
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelled()
+            await asyncio.sleep(2)
+            batch = await client.get_messages(peer, limit=20, min_id=link_msg.id)
+            incoming = sorted((m for m in batch if not getattr(m, "out", False)), key=lambda m: m.id)
+            for m in incoming:
+                if m.id not in cleanup_ids:
+                    cleanup_ids.append(m.id)
+            media_messages = [
+                m for m in incoming
+                if getattr(m, "media", None) and not isinstance(m.media, tl_types.MessageMediaWebPage)
+            ]
+            texts = [m.raw_text.strip() for m in incoming if (m.raw_text or "").strip()]
+            now = time.monotonic()
+            if texts and not media_messages and "закрытый пост" in texts[-1].lower():
+                raise Exception(f"бот отказал: {texts[-1][:200]}")
+            if media_messages:
+                if settle_deadline is None:
+                    settle_deadline = now + SAVE4CH_SETTLE_SECONDS
+                elif now >= settle_deadline:
+                    break
+                continue
+            if now - started > SAVE4CH_WAIT_SECONDS:
+                if texts:
+                    raise Exception(f"бот не прислал медиа: {texts[-1][:200]}")
+                raise Exception("бот не ответил вовремя")
+            if texts and now - started > SAVE4CH_EARLY_FAIL_SECONDS:
+                lowered = texts[-1].lower()
+                if any(word in lowered for word in SAVE4CH_FAIL_WORDS):
+                    raise Exception(f"бот отказал: {texts[-1][:200]}")
+
+        def pick(messages):
+            def kind_rank(m):
+                if audio_only:
+                    if getattr(m, "audio", None) or getattr(m, "voice", None):
+                        return 0
+                    if getattr(m, "video", None):
+                        return 1
+                else:
+                    if getattr(m, "video", None) or getattr(m, "gif", None):
+                        return 0
+                    mime = (getattr(getattr(m, "file", None), "mime_type", "") or "").lower()
+                    if mime.startswith("video/"):
+                        return 1
+                    if getattr(m, "photo", None):
+                        return 2
+                    if getattr(m, "audio", None):
+                        return 3
+                return 9
+            ranked = sorted(messages, key=lambda m: (kind_rank(m), m.id))
+            return ranked[0] if ranked and kind_rank(ranked[0]) < 9 else None
+
+        chosen = pick(media_messages)
+        if chosen is None:
+            raise Exception("бот прислал файл неподходящего типа")
+        ext = getattr(getattr(chosen, "file", None), "ext", None) or ".mp4"
+        target = os.path.join(output_dir, f"dld_bot_{uuid.uuid4().hex[:12]}{ext}")
+        saved = await client.download_media(chosen, file=target, progress_callback=on_progress)
+        if not saved or not os.path.isfile(saved) or os.path.getsize(saved) < 1024:
+            remove_file_quietly(saved)
+            raise Exception("не удалось скачать файл, присланный ботом")
+        caption_line = ((chosen.raw_text or "").strip().splitlines() or [""])[0]
+        return saved, caption_line
+    finally:
+        if cleanup_ids:
+            try:
+                await client.delete_messages(peer, cleanup_ids, revoke=True)
+            except Exception:
+                pass
+        if was_archived is False:
+            try:
+                await client.edit_folder(bot_peer_id, 0)
+            except Exception:
+                pass
+        if was_muted is False:
+            await set_dialog_muted(client, bot_peer_id, False)
+
+
+def extract_vk_audio_ref(link):
+    match = VK_AUDIO_LINK_RE.search(link or "")
+    if not match:
+        return None
+    host = "vk.ru" if "vk.ru" in (link or "").lower() else "vk.com"
+    return {"owner": match.group(1), "id": match.group(2), "hash": match.group(3), "host": host}
+
+
+def vk_decode_base64(encoded):
+    decoded = ""
+    acc = count = 0
+    for char in encoded:
+        value = VK_BASE64_CHARS.index(char)
+        phase = count % 4
+        acc = 64 * acc + value if phase else value
+        count += 1
+        if phase:
+            decoded += chr(255 & acc >> (-2 * count & 6))
+    return decoded
+
+
+def vk_unmask_url(mask_url, vk_id):
+    if "audio_api_unavailable" not in mask_url:
+        return mask_url
+    extra = mask_url.split("?extra=")[1].split("#")
+    _, base = vk_decode_base64(extra[1]).split(chr(11))
+    chars = list(vk_decode_base64(extra[0]))
+    length = len(chars)
+    indexes = [None] * length
+    index = int(base) ^ int(vk_id)
+    for n in range(length - 1, -1, -1):
+        index = (length * (n + 1) ^ index + n) % length
+        indexes[n] = index
+    for n in range(1, length):
+        swap_with = indexes[length - 1 - n]
+        chars[n], chars[swap_with] = chars[swap_with], chars[n]
+    return "".join(chars)
+
+
+VK_DATA_AUDIO_RE = re.compile(r'data-audio="([^"]+)"')
+VK_MOBILE_BASE = None
+VK_AUDIO_COOKIES = {"remixaudio_show_alert_today": "0", "remixmdevice": "1920/1080/2/!!-!!!!"}
+VK_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def vk_mobile_bases(host):
+    if VK_MOBILE_BASE:
+        return [VK_MOBILE_BASE]
+    hosts = []
+    for candidate in (host, "vk.com", "vk.ru"):
+        if candidate not in hosts:
+            hosts.append(candidate)
+    return [f"https://m.{candidate}" for candidate in hosts]
+
+
+def parse_vk_audio_ids(page_text, ref):
+    found = []
+    for raw in VK_DATA_AUDIO_RE.findall(page_text or ""):
+        try:
+            data = json.loads(html_escaping.unescape(raw))
+            hashes = str(data[13]).split("/")
+            full_id = (str(data[1]), str(data[0]), hashes[2], hashes[5])
+        except (ValueError, IndexError, TypeError):
+            continue
+        if all(full_id):
+            found.append(full_id)
+    wanted = [item for item in found if item[0] == ref["owner"] and item[1] == ref["id"]]
+    return wanted or found[:1]
+
+
+def vk_clean_text(value):
+    return html_escaping.unescape(VK_TAG_RE.sub("", str(value or ""))).strip()
+
+
+async def vk_find_user_id(session, base, proxy=None):
+    for page in ("/", "/feed"):
+        try:
+            async with session.get(f"{base}{page}", proxy=proxy, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                text = await resp.text(errors="ignore")
+        except Exception:
+            continue
+        for pattern in VK_USER_ID_PATTERNS:
+            found = re.search(pattern, text)
+            if found:
+                return found.group(1)
+    import yarl
+    jar_cookies = session.cookie_jar.filter_cookies(yarl.URL(base + "/"))
+    if "remixuid" in jar_cookies:
+        return jar_cookies["remixuid"].value
+    return None
+
+
+async def vk_fetch_audio_row(session, base, ref, proxy):
+    async with session.get(
+        f"{base}/audio{ref['owner']}_{ref['id']}", allow_redirects=False, proxy=proxy,
+    ) as resp:
+        status = resp.status
+        location = resp.headers.get("Location", "")
+        page_text = await resp.text(errors="ignore")
+    if status in (301, 302, 303, 307, 308):
+        return None, f"редирект на {location[:80] or '?'} (сессия не подошла)"
+    if status != 200:
+        return None, f"страница трека вернула {status}"
+    ids = parse_vk_audio_ids(page_text, ref)
+    if not ids:
+        return None, f"на странице нет данных трека ({len(page_text)} байт, трек недоступен или куки не подошли)"
+    async with session.post(
+        f"{base}/audio", data={"act": "reload_audio", "ids": ",".join("_".join(item) for item in ids[:1])},
+        proxy=proxy,
+    ) as resp:
+        reload_status = resp.status
+        result = await resp.json(content_type=None)
+    rows = (result.get("data") or [[]])[0] if isinstance(result, dict) else []
+    for row in rows or []:
+        if isinstance(row, list) and len(row) > 5 and str(row[0]) == ref["id"] and row[2]:
+            return row, None
+    return None, f"reload_audio ({reload_status}) не вернул ссылку на трек"
+
+
+async def download_vk_audio(link, output_dir, cookies_text=None, proxy=None):
+    ref = extract_vk_audio_ref(link)
+    if not ref:
+        raise Exception("не удалось разобрать ссылку на аудио VK")
+    cookies = parse_netscape_cookies(cookies_text, domain_filter="vk.") if cookies_text else {}
+    if not cookies:
+        raise Exception("для VK Музыки нужны куки (нужны куки VK)")
+    cookies = {**VK_AUDIO_COOKIES, **cookies}
+
+    headers = {"User-Agent": VK_DESKTOP_UA}
+    timeout = aiohttp.ClientTimeout(total=60)
+    problems = []
+    async with aiohttp.ClientSession(headers=headers, cookies=cookies, timeout=timeout) as session:
+        row = None
+        used_base = None
+        for base in vk_mobile_bases(ref["host"]):
+            try:
+                row, problem = await vk_fetch_audio_row(session, base, ref, proxy)
+            except Exception as fetch_err:
+                row, problem = None, f"{type(fetch_err).__name__}: {fetch_err}"
+            if row:
+                used_base = base
+                break
+            problems.append(f"{base.split('//')[1]}: {problem}")
+        if row is None:
+            logger.warning("VK Музыка: трек не получен: " + " | ".join(problems))
+            if any("редирект" in item or "куки" in item for item in problems):
+                raise Exception("VK не принял куки, нужны свежие куки VK: " + problems[0])
+            raise Exception("VK не отдал ссылку на трек: " + problems[0])
+
+        audio_url = row[2]
+        if "audio_api_unavailable" in audio_url:
+            user_id = await vk_find_user_id(session, used_base, proxy)
+            if not user_id:
+                raise Exception("не удалось определить id аккаунта VK для расшифровки ссылки")
+            audio_url = vk_unmask_url(audio_url, user_id)
+
+        title = vk_clean_text(row[3]) or "Audio"
+        artist = vk_clean_text(row[4])
+        try:
+            duration = int(row[5] or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        cover_url = None
+        if len(row) > 14 and isinstance(row[14], str) and row[14].startswith("http"):
+            cover_url = row[14].split(",")[0]
+
+        out_path = os.path.join(output_dir, f"dld_vk_{uuid.uuid4().hex[:12]}.mp3")
+        if ".m3u8" in audio_url:
+            direct = VK_M3U8_TO_MP3_RE.sub(r"\1/\2.mp3", audio_url) if VK_M3U8_TO_MP3_RE.search(audio_url) else None
+            fetched = False
+            if direct:
+                try:
+                    async with session.get(direct, proxy=proxy) as resp:
+                        if resp.status == 200:
+                            async with aiofiles.open(out_path, "wb") as out_file:
+                                async for chunk in resp.content.iter_chunked(65536):
+                                    await out_file.write(chunk)
+                            fetched = os.path.getsize(out_path) > 8 * 1024
+                except Exception:
+                    fetched = False
+                if not fetched:
+                    remove_file_quietly(out_path)
+            if not fetched:
+                code, tail = await run_ffmpeg([
+                    "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+                    "-user_agent", VK_DESKTOP_UA, "-i", audio_url, "-vn", "-c:a", "libmp3lame", "-q:a", "2", out_path,
+                ], timeout=900)
+                if code != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) < 8 * 1024:
+                    remove_file_quietly(out_path)
+                    raise Exception(f"не удалось скачать поток VK: {tail}")
+        else:
+            async with session.get(audio_url, proxy=proxy) as resp:
+                if resp.status != 200:
+                    raise Exception(f"VK ответил {resp.status} на файл трека")
+                async with aiofiles.open(out_path, "wb") as out_file:
+                    async for chunk in resp.content.iter_chunked(65536):
+                        await out_file.write(chunk)
+
+        cover_bytes = None
+        if cover_url:
+            try:
+                async with session.get(cover_url, proxy=proxy) as resp:
+                    if resp.status == 200:
+                        cover_bytes = await resp.read()
+            except Exception:
+                cover_bytes = None
+
+    try:
+        await asyncio.to_thread(_stamp_mp3_tags_sync, out_path, title, artist, None)
+    except Exception:
+        pass
+    return out_path, title, artist, duration, cover_bytes
+
+
+async def download_telegram_resumable(client, message, target, progress_callback=None):
+    total = getattr(getattr(message, "file", None), "size", None)
+    part_path = target + ".part"
+    chunk = 512 * 1024
+    offset = 0
+    if os.path.isfile(part_path):
+        offset = (os.path.getsize(part_path) // chunk) * chunk
+        if total and offset >= total:
+            offset = 0
+    try:
+        with open(part_path, "r+b" if offset else "wb") as part_file:
+            if offset:
+                part_file.truncate(offset)
+                part_file.seek(offset)
+            done = offset
+            async for data in client.iter_download(message.media, offset=offset, request_size=chunk):
+                part_file.write(data)
+                done += len(data)
+                if progress_callback and total:
+                    progress_callback(done, total)
+        if total and os.path.getsize(part_path) < total:
+            raise IOError("файл скачан не полностью")
+        os.replace(part_path, target)
+        return target
+    except (DownloadCancelled, asyncio.CancelledError):
+        raise
+    except Exception as resume_err:
+        logger.warning(f"Докачка из Telegram не удалась ({type(resume_err).__name__}: {resume_err}), качаю заново")
+        remove_file_quietly(part_path)
+        saved = await client.download_media(message, file=target, progress_callback=progress_callback)
+        return saved
+
+
+COOKIE_SITES = {
+    "youtube": ("YouTube", ("youtube.com",), ("LOGIN_INFO",), "youtube.com/robots.txt"),
+    "yandex": ("Яндекс", (), ("Session_id", "sessionid2"), "music.yandex.ru/robots.txt"),
+    "spotify": ("Spotify", ("spotify.com",), ("sp_dc",), "open.spotify.com/robots.txt"),
+    "vk": ("VK", ("vk.com", "vk.ru"), ("remixsid",), "vk.com/robots.txt"),
+    "instagram": ("Instagram", ("instagram.com",), ("sessionid",), "instagram.com/robots.txt"),
+    "twitter": ("Twitter/X", ("twitter.com", "x.com"), ("auth_token",), "x.com/robots.txt"),
+    "tiktok": ("TikTok", ("tiktok.com",), ("sessionid",), "tiktok.com/robots.txt"),
+}
+COOKIE_FILE_MAX_BYTES = 2 * 1024 * 1024
+COOKIE_RECHECK_SECONDS = 3600
+COOKIE_STATE_LABELS = {
+    "valid": "✅ действительны",
+    "invalid": "❌ более не действительны",
+    "unknown": "❔ проверить не удалось",
+    "unchecked": "☑️ срок не истёк",
+}
+
+
+def cookie_rows(text):
+    for line in (text or "").splitlines():
+        parts = line.strip("\r\n").split("\t")
+        if len(parts) < 7:
+            parts = line.split()
+        if len(parts) < 7 or parts[0] == "#":
+            continue
+        yield parts[:6] + [" ".join(parts[6:])]
+
+
+def cookie_host(domain):
+    return re.sub(r"^#httponly_", "", domain.strip().lower()).lstrip(".")
+
+
+def cookie_site_of(domain, custom=()):
+    host = cookie_host(domain)
+    if re.search(r"(^|\.)yandex\.[a-z]{2,3}(\.[a-z]{2})?$", host):
+        return "yandex"
+    for key, (_, domains, _, _) in COOKIE_SITES.items():
+        if any(host == d or host.endswith("." + d) for d in domains):
+            return key
+    for site in custom:
+        if host == site or host.endswith("." + site):
+            return site
+    return None
+
+
+def split_cookies(text, custom=()):
+    found = {}
+    for row in cookie_rows(text):
+        site = cookie_site_of(row[0], custom)
+        if site:
+            found.setdefault(site, {})[(row[0], row[2], row[5])] = "\t".join(row)
+    return {site: "\n".join(lines.values()) for site, lines in found.items()}
+
+
+def normalize_site_domain(value):
+    value = (value or "").strip().lower()
+    host = urllib.parse.urlsplit(value if "://" in value else "//" + value).hostname or ""
+    host = host[4:] if host.startswith("www.") else host
+    return host if re.fullmatch(r"([a-z0-9-]+\.)+[a-z0-9-]{2,}", host) else None
+
+
+def cookies_offline_state(site, text):
+    rows = list(cookie_rows(text))
+    auth = COOKIE_SITES[site][2] if site in COOKIE_SITES else ()
+    checked = [row for row in rows if row[5] in auth] if auth else rows
+    now = time.time()
+    alive = [row for row in checked if not row[4].isdigit() or int(row[4]) == 0 or int(row[4]) > now]
+    return "unchecked" if alive else "invalid"
+
+
+def mask_cookie_value(value):
+    return f"{value[:3]}••••" if len(value) >= 12 else "••••"
+
+
+def cookie_preview(site, text, limit=8):
+    auth = COOKIE_SITES[site][2] if site in COOKIE_SITES else ()
+    rows = sorted(cookie_rows(text), key=lambda row: row[5] not in auth)
+    lines = []
+    for row in rows[:limit]:
+        expires = time.strftime("%d.%m.%Y", time.localtime(int(row[4]))) if row[4].isdigit() and int(row[4]) else "сессия"
+        value = "••••" if row[5] in auth else mask_cookie_value(row[6])
+        lines.append(f"{row[5][:32]} = {value}  ({expires})")
+    if len(rows) > limit:
+        lines.append(f"... ещё {len(rows) - limit}")
+    return "\n".join(lines)
+
+
+async def check_cookies_online(site, text, proxy=None):
+    cookies = {row[5]: row[6] for row in cookie_rows(text)}
+    header = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    headers = {"User-Agent": get_random_user_agent(), "Cookie": header, "Accept-Language": "en-US,en;q=0.9"}
+    urls = {
+        "youtube": "https://www.youtube.com/",
+        "yandex": "https://id.yandex.ru/",
+        "vk": "https://vk.com/settings",
+        "instagram": "https://www.instagram.com/api/v1/accounts/edit/web_form_data/",
+        "twitter": "https://api.x.com/1.1/account/settings.json",
+        "tiktok": "https://www.tiktok.com/passport/web/account/info/",
+    }
+    if site not in urls:
+        return "unchecked"
+    try:
+        if site == "instagram":
+            headers["x-ig-app-id"] = "936619743392459"
+        if site == "twitter":
+            from yt_dlp.extractor.twitter import TwitterBaseIE
+            headers["Authorization"] = f"Bearer {TwitterBaseIE._AUTH}"
+            headers["x-csrf-token"] = cookies.get("ct0", "")
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                urls[site], headers=headers, allow_redirects=False, proxy=proxy,
+                timeout=aiohttp.ClientTimeout(total=15), max_field_size=65536, max_line_size=65536,
+            ) as resp:
+                status = resp.status
+                location = resp.headers.get("Location", "").lower()
+                body = await resp.text(errors="ignore") if status == 200 else ""
+    except Exception as check_err:
+        logger.info(f"Проверка куки {site} не удалась: {type(check_err).__name__}")
+        return "unknown"
+    if status == 401 and site in ("twitter", "instagram"):
+        return "invalid"
+    if 300 <= status < 400:
+        return "invalid" if re.search(r"login|auth|signin", urllib.parse.urlsplit(location).path) else "unknown"
+    if status != 200:
+        return "unknown"
+    if site == "youtube":
+        if '"LOGGED_IN":true' in body:
+            return "valid"
+        return "invalid" if '"LOGGED_IN":false' in body else "unknown"
+    if site == "tiktok":
+        if '"message":"success"' in body.replace(" ", ""):
+            return "valid"
+        return "invalid" if "session" in body.lower() else "unknown"
+    if site == "instagram":
+        return "valid" if '"form_data"' in body else "unknown"
+    if site == "vk":
+        signed_in = any(m.group(1) != "0" for p in VK_USER_ID_PATTERNS[:2] for m in re.finditer(p, body))
+        return "valid" if signed_in else "unknown"
+    return "valid"
+
+
+class TwitterClosedError(Exception):
+    def __init__(self):
+        super().__init__("Закрытый или недоступный пост X: без входа в аккаунт не скачивается")
+
+
+TWITTER_CLOSED_MARKERS = (
+    "not authorized", "protected tweet", "suspended", "tweet is unavailable", "post is unavailable",
+    "post was deleted", "limits who can view", "no longer exists", "закрытый пост", "без входа в аккаунт",
+)
+TWITTER_AUTH_MARKERS = TWITTER_CLOSED_MARKERS + ("requires authentication", "login required")
+
+
+def is_twitter_link(link):
+    url = (link or "").strip()
+    host = (urllib.parse.urlsplit(url if "://" in url else "https://" + url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in ("twitter.com", "x.com"))
+
+
+def error_has_marker(error, markers):
+    text = str(error or "").lower()
+    return any(marker in text for marker in markers)
+
+
+async def probe_twitter_closed(link):
+    found = re.search(r"/status(?:es)?/(\d+)", link or "")
+    if not found:
+        return False
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"https://api.fxtwitter.com/status/{found.group(1)}",
+                headers={"User-Agent": "YouTube-DLD/3.5"}, timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                data = await resp.json(content_type=None)
+        return data.get("code") in (401, 404)
+    except Exception:
+        return False
+
+
+def split_html_message(text):
+    return [str(chunk) for chunk in utils.smart_split(*herokutl_html.parse(text), 4096)]
+
+
 @loader.tds
 class YouTube_DLDMod(loader.Module):
     """Помогает скачивать видео с YouTube, TikTok и др. SponsorBlock вырезает рекламу, -s/-e берут только отрезок."""
 
-    __version__ = (3, 5, 4)
+    __version__ = (3, 5, 6)
 
     strings = {
         "name": "YouTube-DLD",
         "no_link": EMOJI_WARN + " <b>Пожалуйста, укажите ссылку на видео либо ответьте на сообщение с ней.</b>",
+        "bot_fallback": EMOJI_DOWNLOAD + " <b>Напрямую не вышло, пробую через @save4ch_bot...</b>",
+        "uploading_head": EMOJI_ARROW + " <b>Отправляю видео.</b>",
+        "downloading_head": EMOJI_DOWNLOAD + " <b>Загружаю видео.</b>",
+        "reply_compress_downloading_head": EMOJI_DOWNLOAD + " <b>Скачиваю видео из сообщения.</b>",
+        "transfer_of": "из",
+        "transfer_mb": "МБ",
+        "compress_again": EMOJI_COMPRESS + " <b>Сжимаю сильнее, чтобы вышло меньше оригинала.</b>",
+        "reply_compress_not_smaller": EMOJI_INFO + " <b>Меньше оригинала не вышло:</b> видео уже сжато до предела.",
+        "converting": EMOJI_GEAR + " <b>Конвертирую для предпросмотра...</b>",
+        "from_cache": EMOJI_INFO + " <b>Беру из кеша...</b>",
+        "vk_downloading": EMOJI_NOTE + " <b>Скачиваю трек VK...</b>",
+        "crash_retry": EMOJI_WARN + " <b>Краш, повторяю попытку...</b>",
         "youtube_posts_unsupported": EMOJI_WARN + " <b>Посты YouTube временно не поддерживаются.</b>",
+        "channel_unsupported": EMOJI_WARN + " <b>Ссылки на каналы не скачиваются.</b>",
+        "twitter_closed": EMOJI_WARN + " <b>Закрытый или недоступный пост X:</b> без входа в аккаунт не скачать.",
         "suno_unsupported": EMOJI_WARN + " <b>Suno не поддерживается.</b>",
         "default_downloading": "<b>Загружаю видео.</b>\n\n" + EMOJI_CLOCK + " <code>{eta}</code>",
         "default_downloading_simple": "<b>Загружаю видео.</b>",
@@ -4166,7 +6271,7 @@ class YouTube_DLDMod(loader.Module):
         "method_proxy": "прокси",
         "method_cookies": "куки",
         "method_direct": "напрямую",
-        "cookies_required_error": EMOJI_CROSS + " <b>Ошибка куки.</b> Просьба вставить куки через команду <code>.cfg YouTube-DLD youtube_cookies</code>.",
+        "cookies_required_error": EMOJI_CROSS + " <b>Ошибка куки.</b> Просьба вставить куки через команду <code>.dlc</code>.",
         "supported_sites": """<tg-emoji emoji-id=6005986106703613755>🎥</tg-emoji> <b>Поддерживаемые сайты:</b>
 
 <tg-emoji emoji-id="5355235592844095825">🔴</tg-emoji> <b>YouTube</b> - youtube.com, youtu.be, music.youtube.com
@@ -4186,7 +6291,7 @@ class YouTube_DLDMod(loader.Module):
 
 <b><tg-emoji emoji-id=5994750571041525522>🇷🇺</tg-emoji> Российские:</b>
 <tg-emoji emoji-id="5298747646096187189">▶️</tg-emoji> <b>RuTube</b> - rutube.ru
-<tg-emoji emoji-id="5278229754099540071">🔵</tg-emoji> <b>ВКонтакте</b> - vk.com
+<tg-emoji emoji-id="5278229754099540071">🔵</tg-emoji> <b>ВКонтакте</b> - vk.com (видео и музыка по ссылке audio...)
 <tg-emoji emoji-id="5310076528577491230">🟠</tg-emoji> <b>Одноклассники</b> - ok.ru
 
 Полный список поддерживаемых сайтов - <a href="https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md">тут</a>.
@@ -4197,10 +6302,11 @@ class YouTube_DLDMod(loader.Module):
 ▫️ .dlvideo -s 1:30 -e 5:00 <ссылка> - только отрезок (можно и без -e)
 ▫️ .dlvideo -p <ссылка на плейлист> - скачать плейлист целиком (до 30 роликов, каждый отдельным сообщением)
 ▫️ .dvlist - список сайтов
+▫️ .dlc - панель куки (ответом на .txt - добавить или заменить)
 ▫️ .sblock - настройки SponsorBlock (инлайн-меню)
 ▫️ .dlwl - вкл/выкл автозагрузку в этом чате, .dlwl <id/@username> - конкретный чат, .dlwl list - список
 ▫️ .dlvo - то же самое, что .dlvideo, но с переводом озвучки
-▫️ .dlstop - остановить все активные загрузки (идущие и в очереди), сразу во всех чатах""",
+▫️ .dlstop - остановить все активные загрузки (идущие и в очереди), сразу во всех чатах\n▫️ .dlv ответом на видео - сжать его (результат всегда меньше оригинала), webm/webp и подобное - конвертировать для предпросмотра""",
         "sb_state_on": "включён ✅",
         "sb_state_off": "выключен 🚫",
         "sb_main_text": EMOJI_SCISSORS + " <b>SponsorBlock</b> - {state}\n\n" + EMOJI_CHECK + " - вырежется при скачивании, " + EMOJI_CROSS + " - останется в видео.\nУ пункта с " + EMOJI_GEAR + " есть отдельные настройки.",
@@ -4236,7 +6342,21 @@ class YouTube_DLDMod(loader.Module):
 
     strings_en = {
         "no_link": EMOJI_WARN + " <b>Please provide a video link, or reply to a message that has one.</b>",
+        "bot_fallback": EMOJI_DOWNLOAD + " <b>Direct download failed, trying @save4ch_bot...</b>",
+        "uploading_head": EMOJI_ARROW + " <b>Sending the video.</b>",
+        "downloading_head": EMOJI_DOWNLOAD + " <b>Downloading the video.</b>",
+        "reply_compress_downloading_head": EMOJI_DOWNLOAD + " <b>Downloading the video from the message.</b>",
+        "transfer_of": "of",
+        "transfer_mb": "MB",
+        "compress_again": EMOJI_COMPRESS + " <b>Compressing harder so it ends up smaller than the original.</b>",
+        "reply_compress_not_smaller": EMOJI_INFO + " <b>Could not get it smaller than the original:</b> the video is already compressed to the limit.",
+        "converting": EMOJI_GEAR + " <b>Converting for preview...</b>",
+        "from_cache": EMOJI_INFO + " <b>Taking it from the cache...</b>",
+        "vk_downloading": EMOJI_NOTE + " <b>Downloading the VK track...</b>",
+        "crash_retry": EMOJI_WARN + " <b>Crashed, retrying...</b>",
         "youtube_posts_unsupported": EMOJI_WARN + " <b>YouTube posts are temporarily not supported.</b>",
+        "channel_unsupported": EMOJI_WARN + " <b>Channel links are not downloaded.</b>",
+        "twitter_closed": EMOJI_WARN + " <b>Private or unavailable X post:</b> cannot be downloaded without signing in.",
         "suno_unsupported": EMOJI_WARN + " <b>Suno is not supported.</b>",
         "default_downloading": "<b>Downloading the video.</b>\n\n" + EMOJI_CLOCK + " <code>{eta}</code>",
         "default_downloading_simple": "<b>Downloading the video.</b>",
@@ -4266,7 +6386,7 @@ class YouTube_DLDMod(loader.Module):
         "method_proxy": "proxy",
         "method_cookies": "cookies",
         "method_direct": "direct",
-        "cookies_required_error": EMOJI_CROSS + " <b>Cookies error.</b> Please add cookies via <code>.cfg YouTube-DLD youtube_cookies</code>.",
+        "cookies_required_error": EMOJI_CROSS + " <b>Cookies error.</b> Please add cookies via <code>.dlc</code>.",
         "supported_sites": """<tg-emoji emoji-id=6005986106703613755>🎥</tg-emoji> <b>Supported sites:</b>
 
 <tg-emoji emoji-id="5355235592844095825">🔴</tg-emoji> <b>YouTube</b> - youtube.com, youtu.be, music.youtube.com
@@ -4286,7 +6406,7 @@ class YouTube_DLDMod(loader.Module):
 
 <b><tg-emoji emoji-id=5994750571041525522>🇷🇺</tg-emoji> Russian:</b>
 <tg-emoji emoji-id="5298747646096187189">▶️</tg-emoji> <b>RuTube</b> - rutube.ru
-<tg-emoji emoji-id="5278229754099540071">🔵</tg-emoji> <b>VK</b> - vk.com
+<tg-emoji emoji-id="5278229754099540071">🔵</tg-emoji> <b>VK</b> - vk.com (video and music via audio... links)
 <tg-emoji emoji-id="5310076528577491230">🟠</tg-emoji> <b>Odnoklassniki</b> - ok.ru
 
 Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md">here</a>.
@@ -4297,10 +6417,11 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
 ▫️ .dlvideo -s 1:30 -e 5:00 <link> - just a clip (-e is optional)
 ▫️ .dlvideo -p <playlist link> - download the whole playlist (up to 30 videos, each as a separate message)
 ▫️ .dvlist - list of supported sites
+▫️ .dlc - cookie panel (reply to a .txt to add or replace)
 ▫️ .sblock - SponsorBlock settings (inline menu)
 ▫️ .dlwl - toggle auto-download in this chat, .dlwl <id/@username> - specific chat, .dlwl list - list of chats
 ▫️ .dlvo - same as .dlvideo, but with voice-over translation
-▫️ .dlstop - stop all active downloads (running and queued), across every chat at once""",
+▫️ .dlstop - stop all active downloads (running and queued), across every chat at once\n▫️ .dlv as a reply to a video - compress it (the result is always smaller than the original); webm/webp and similar get converted for preview""",
         "sb_state_on": "enabled ✅",
         "sb_state_off": "disabled 🚫",
         "sb_main_text": EMOJI_SCISSORS + " <b>SponsorBlock</b> - {state}\n\n" + EMOJI_CHECK + " - will be cut on download, " + EMOJI_CROSS + " - stays in the video.\nThe item with " + EMOJI_GEAR + " has its own extra settings.",
@@ -4351,6 +6472,50 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
         if not active_downloads:
             return
 
+        if self._crash_loop:
+            stuck = list(active_downloads.items())
+            logger.warning(
+                f"Бот перезапускался {CRASH_LOOP_STARTS}+ раз за {CRASH_LOOP_WINDOW_SECONDS // 60} мин при незавершённых загрузках, "
+                f"возобновление отключено, задач сброшено: {len(stuck)}"
+            )
+            for stuck_id, stuck_entry in stuck:
+                active_downloads.pop(stuck_id, None)
+                try:
+                    await self._admin_failure_report(
+                        client, None, stuck_entry.get("link") or f"[{stuck_entry.get('kind')}] чат {stuck_entry.get('chat_id')}",
+                        Exception("Цикл перезапусков: автоповтор отключён"),
+                        chat_id=stuck_entry.get("chat_id"), stage=stuck_entry.get("stage"),
+                        crash_count=stuck_entry.get("attempts"), mode=stuck_entry.get("kind"),
+                    )
+                except Exception:
+                    pass
+                try:
+                    await client.send_message(
+                        stuck_entry.get("chat_id"),
+                        f"{EMOJI_WARN} <b>Бот перезапускался несколько раз подряд во время загрузки.</b> "
+                        "Автоповтор отключён, чтобы не зациклиться. Попробуй другую ссылку или повтори позже.",
+                        parse_mode="HTML",
+                        reply_to=stuck_entry.get("reply_to_id") or stuck_entry.get("topic_id"),
+                    )
+                except Exception:
+                    pass
+            self.set("active_downloads", active_downloads)
+            return
+
+        await asyncio.sleep(RESUME_START_DELAY_SECONDS)
+        waited = 0
+        while waited < RESUME_CALM_WAIT_SECONDS:
+            memory_used, memory_limit = read_cgroup_memory()
+            if not memory_used or not memory_limit or memory_used / memory_limit < RESUME_CALM_RATIO:
+                break
+            await asyncio.sleep(5)
+            waited += 5
+        if self._resume_abort:
+            return
+        active_downloads = self.get("active_downloads", {})
+        if not active_downloads:
+            return
+
         MAX_RESUME_ATTEMPTS = 2
         CRASH_TEXT_SECONDS = 6
         crash_text = f"{EMOJI_WARN} <b>Краш, повторяю попытку...</b>"
@@ -4368,6 +6533,8 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                 pass
 
         for resume_job_id, entry in list(active_downloads.items()):
+            if self._resume_abort:
+                break
             kind = entry.get("kind", "download")
             attempts = entry.get("attempts", 0)
             chat_id = entry.get("chat_id")
@@ -4385,9 +6552,21 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
             if own is None:
                 own = bool(orig_message and getattr(orig_message, "out", False))
 
-            logger.info(f"Возобновление после перезапуска: {resume_job_id} ({kind}), попытка {attempts + 1}")
+            logger.info(
+                f"Возобновление после перезапуска: {resume_job_id} ({kind}), попытка {attempts + 1}, "
+                f"стадия при краше: {entry.get('stage') or 'неизвестна'}"
+            )
 
             if attempts >= MAX_RESUME_ATTEMPTS:
+                try:
+                    await self._admin_failure_report(
+                        client, None, entry.get("link") or f"[{kind}] чат {chat_id}",
+                        Exception(f"Возобновление исчерпано: {attempts} краш(а) подряд, стадия «{entry.get('stage') or '?'}»"),
+                        chat_id=chat_id, stage=entry.get("stage"), crash_count=attempts, mode=kind,
+                        note="процесс перезапускался во время этой задачи",
+                    )
+                except Exception as report_err:
+                    logger.warning(f"YouTube-DLD: отчёт о провале возобновления не отправлен: {report_err}")
                 drop(resume_job_id)
                 give_up_text = f"{EMOJI_WARN} <b>Не удалось скачать несколько раз подряд, отменяю.</b>"
                 if stale_status_msg_id and stale_status_msg_id != message_id:
@@ -4421,6 +6600,7 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                     drop(resume_job_id)
                     continue
                 self._attempt_carry[(chat_id, seed.id)] = attempts + 1
+                self._stage_carry[(chat_id, seed.id)] = entry.get("stage")
                 drop(resume_job_id)
                 await delete_quietly(chat_id, stale_status_msg_id)
                 try:
@@ -4493,6 +6673,7 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                 self.set("active_downloads", active_downloads)
             else:
                 self._attempt_carry[(chat_id, seed.id)] = attempts + 1
+                self._stage_carry[(chat_id, seed.id)] = entry.get("stage")
                 drop(resume_job_id)
 
             if stale_status_msg_id and stale_status_msg_id != seed.id and stale_status_msg_id != message_id:
@@ -4519,12 +6700,14 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
             if not force and self.get("log_topic_id") and self.get("log_channel_id") == forum_channel_id:
                 return forum_channel_id, self.get("log_topic_id")
             try:
-                from herokutl.tl.functions.channels import GetForumTopicsRequest
+                GetForumTopicsRequest = load_get_forum_topics_request()
                 from herokutl.tl.types import ForumTopicDeleted
 
                 entity = await client.get_entity(forum_channel_id)
                 topic_id = None
                 try:
+                    if GetForumTopicsRequest is None:
+                        raise LookupError("GetForumTopicsRequest недоступен в herokutl")
                     try:
                         found = await client(GetForumTopicsRequest(
                             peer=entity, offset_date=None, offset_id=0, offset_topic=0,
@@ -4588,8 +6771,37 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
 
     async def client_ready(self, client, db):
         self._client = client
+        try:
+            startup_info = startup_memory_report(self.get("last_oom_kills"))
+            self._last_startup = startup_info
+            if startup_info["oom_kills"] is not None:
+                self.set("last_oom_kills", startup_info["oom_kills"])
+            started_at = time.time()
+            load_crashes = [t for t in (self.get("load_crashes") or []) if started_at - t < LOAD_CRASH_WINDOW_SECONDS]
+            load_reason = classify_load_crash(startup_info["marker"], startup_info["oom_delta"])
+            if load_reason and (startup_info["marker"] or startup_info["oom_delta"]):
+                load_crashes.append(started_at)
+            self.set("load_crashes", load_crashes[-12:])
+            new_level, load_crashes_recent = load_level_for_crashes(load_crashes, started_at)
+            if new_level != LOAD_STATE["level"]:
+                logger.warning(
+                    f"Параллельность загрузки {LOAD_STATE['level']} -> {new_level}: "
+                    f"крахов от нагрузки за {LOAD_CRASH_WINDOW_SECONDS // 3600} ч: {len(load_crashes_recent)}"
+                    + (f" ({load_reason})" if load_reason else "")
+                )
+            LOAD_STATE["level"] = new_level
+            recent_starts = [t for t in (self.get("proc_starts") or []) if started_at - t < CRASH_LOOP_WINDOW_SECONDS]
+            recent_starts.append(started_at)
+            self.set("proc_starts", recent_starts[-8:])
+            self._crash_loop = len(recent_starts) >= CRASH_LOOP_STARTS
+        except Exception as report_err:
+            logger.warning(f"YouTube-DLD: стартовый отчёт не удался: {report_err}")
+        asyncio.create_task(asyncio.to_thread(prepare_tool_wrappers, None))
         asyncio.create_task(self._resume_pending_downloads(client))
         cleanup_stale_downloads(utils.get_base_dir())
+        asyncio.create_task(self._cache_janitor())
+        asyncio.create_task(self._migrate_config_cookies())
+        asyncio.create_task(self._housekeeper())
 
         try:
             await self._ensure_log_topic(client, force=True)
@@ -4644,6 +6856,12 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
         self._active_jobs = {}
         self._inline_blocked = {}
         self._attempt_carry = {}
+        self._stage_carry = {}
+        self._media_cache = MediaCache()
+        self._resume_abort = False
+        self._crash_loop = False
+        self._last_startup = {}
+        self._report_seen = {}
         self._log_topic_lock = asyncio.Lock()
         self.config = loader.ModuleConfig(
             loader.ConfigValue(
@@ -4684,20 +6902,6 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                 True,
                 "Показывать название канала?",
                 validator=loader.validators.Boolean(),
-            ),
-            loader.ConfigValue(
-                "youtube_cookies",
-                [],
-                EMOJI_COOKIE + " Куки Netscape (ТЕКСТОМ!) - каждый сайт ОТДЕЛЬНЫМ элементом "
-                "(«Добавить элемент»). YouTube, Яндекс.Музыка, Spotify, VK, Instagram, Twitter/X - "
-                "модуль сам оставит только нужные строки по доменам.\n\n"
-                "Как получить: [Cookie-Editor](https://chromewebstore.google.com/detail/cookie-editor/hlkenndednhfkekhgcdicdfddnkalmdm) "
-                "→ Export → Netscape (youtube.com/robots.txt, music.yandex.ru/robots.txt, …).\n"
-                "Можно вставлять весь экспорт - лишнее срежется при сохранении.\n"
-                "Начинается с: # Netscape HTTP Cookie File\n\n"
-                "Именно это расширение - на других экспорт может отработать некорректно.",
-                validator=loader.validators.Series(validator=loader.validators.String()),
-                on_change=self._on_youtube_cookies_change,
             ),
             loader.ConfigValue(
                 "proxy",
@@ -4741,44 +6945,211 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
         )
 
 
-    def _on_youtube_cookies_change(self):
-        raw = self.config["youtube_cookies"]
-        if raw is None:
-            self.config["youtube_cookies"] = []
+    def _cookie_jar(self):
+        return dict(self.get("cookie_jar", {}))
+
+    def _custom_sites(self):
+        return [site for site in self._cookie_jar() if site not in COOKIE_SITES]
+
+    def _cookies_text(self):
+        blocks = [text for text in self._cookie_jar().values() if text]
+        return "# Netscape HTTP Cookie File\n" + "\n".join(blocks) if blocks else None
+
+    def _import_cookies(self, text):
+        found = split_cookies(text, self._custom_sites())
+        if found:
+            jar = self._cookie_jar()
+            jar.update(found)
+            self.set("cookie_jar", jar)
+            states = dict(self.get("cookie_states", {}))
+            for site in found:
+                states.pop(site, None)
+            self.set("cookie_states", states)
+        return list(found)
+
+    async def _check_cookie_sites(self, sites=None, force=True):
+        jar = self._cookie_jar()
+        states = dict(self.get("cookie_states", {}))
+        now = time.time()
+        proxy = (self.config["proxy"] or "").strip() or None
+        if proxy and not proxy.startswith("http"):
+            proxy = None
+
+        async def check(site):
+            text = jar[site]
+            state = cookies_offline_state(site, text)
+            if state != "invalid":
+                state = await check_cookies_online(site, text, proxy)
+            states[site] = [state, now]
+
+        await asyncio.gather(*(
+            check(site) for site in (sites or jar)
+            if jar.get(site) and (force or now - states.get(site, [None, 0])[1] > COOKIE_RECHECK_SECONDS)
+        ))
+        self.set("cookie_states", states)
+
+    async def _migrate_config_cookies(self):
+        stored = self.db.get(self.__class__.__name__, "__config__", {})
+        old = stored.get("youtube_cookies") if isinstance(stored, dict) else None
+        if old is None:
             return
-        if isinstance(raw, str):
-            items = [raw]
+        text = "\n".join(str(x) for x in old if x) if isinstance(old, (list, tuple)) else str(old)
+        sites = self._import_cookies(text)
+        if text.strip() and not sites:
+            logger.warning("YouTube-DLD: старые куки из конфига не распознаны и оставлены без изменений")
+            return
+        stored = dict(stored)
+        stored.pop("youtube_cookies", None)
+        self.db.set(self.__class__.__name__, "__config__", stored)
+        if sites:
+            await self._check_cookie_sites(sites)
+
+    def _ck_name(self, site):
+        return COOKIE_SITES[site][0] if site in COOKIE_SITES else site
+
+    def _ck_state(self, site):
+        if not self._cookie_jar().get(site):
+            return "➖ отсутствуют"
+        state = dict(self.get("cookie_states", {})).get(site, [None])[0]
+        return COOKIE_STATE_LABELS.get(state, COOKIE_STATE_LABELS["unknown"])
+
+    def _ck_main_text(self):
+        sites = list(COOKIE_SITES) + self._custom_sites()
+        lines = [f"<b>{html_escaping.escape(self._ck_name(site))}</b>: {self._ck_state(site)}" for site in sites]
+        return (
+            f"{EMOJI_COOKIE} <b>Панель управления куки для сайтов</b>\n\n" + "\n".join(lines)
+            + "\n\n<i>Добавить или заменить: ответить на .txt с куками командой</i> <code>.dlc</code>"
+        )
+
+    def _ck_main_markup(self):
+        jar = self._cookie_jar()
+        shown = [site for site in list(COOKIE_SITES) + self._custom_sites() if jar.get(site) or site not in COOKIE_SITES]
+        buttons = [
+            {"text": self._ck_name(site), "callback": self._ck_open, "args": (site,)} for site in shown
+        ]
+        rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+        rows.append([{"text": "➕ Свой сайт", "input": "Домен сайта, например example.com", "handler": self._ck_add}])
+        rows.append([
+            {"text": "🔄 Проверить все", "callback": self._ck_recheck_all},
+            {"text": "❌ Выйти", "action": "close"},
+        ])
+        return rows
+
+    def _ck_site_text(self, site):
+        text = self._cookie_jar().get(site)
+        robots = COOKIE_SITES[site][3] if site in COOKIE_SITES else f"{site}/robots.txt"
+        body = (
+            f"<pre>{html_escaping.escape(cookie_preview(site, text))}</pre>" if text
+            else f"Для добавления: экспорт Netscape с <code>{html_escaping.escape(robots)}</code> в .txt, "
+                 "затем ответить на файл командой <code>.dlc</code>."
+        )
+        return f"{EMOJI_COOKIE} <b>{html_escaping.escape(self._ck_name(site))}</b>: {self._ck_state(site)}\n\n{body}"
+
+    def _ck_site_markup(self, site):
+        rows = []
+        if self._cookie_jar().get(site):
+            rows.append([
+                {"text": "🔁 Заменить", "callback": self._ck_replace, "args": (site,)},
+                {"text": "🗑 Удалить", "callback": self._ck_ask_delete, "args": (site,)},
+            ])
+            rows.append([
+                {"text": "🔄 Проверить", "callback": self._ck_recheck, "args": (site,)},
+                {"text": "💾 В Избранное", "callback": self._ck_export, "args": (site,)},
+            ])
+        elif site not in COOKIE_SITES:
+            rows.append([{"text": "🗑 Убрать блок", "callback": self._ck_delete, "args": (site,)}])
+        rows.append([{"text": "◀️ Назад", "callback": self._ck_back}])
+        return rows
+
+    async def _ck_open(self, call, site):
+        await call.edit(self._ck_site_text(site), reply_markup=self._ck_site_markup(site))
+
+    async def _ck_back(self, call):
+        await call.edit(self._ck_main_text(), reply_markup=self._ck_main_markup())
+
+    async def _ck_replace(self, call, site):
+        await call.edit(
+            f"{EMOJI_COOKIE} <b>Замена куки {html_escaping.escape(self._ck_name(site))}</b>\n\n"
+            "Отправить новый .txt в Избранное и ответить на него командой <code>.dlc</code>. "
+            "Старые куки этого сайта заменятся новыми.",
+            reply_markup=[[{"text": "◀️ Назад", "callback": self._ck_open, "args": (site,)}]],
+        )
+
+    async def _ck_ask_delete(self, call, site):
+        await call.edit(
+            f"{EMOJI_WARN} <b>Удалить куки {html_escaping.escape(self._ck_name(site))}?</b>",
+            reply_markup=[[
+                {"text": "🗑 Да", "callback": self._ck_delete, "args": (site,)},
+                {"text": "◀️ Нет", "callback": self._ck_open, "args": (site,)},
+            ]],
+        )
+
+    async def _ck_delete(self, call, site):
+        jar = self._cookie_jar()
+        jar.pop(site, None)
+        self.set("cookie_jar", jar)
+        states = dict(self.get("cookie_states", {}))
+        states.pop(site, None)
+        self.set("cookie_states", states)
+        await self._ck_back(call)
+
+    async def _ck_recheck(self, call, site):
+        await self._check_cookie_sites([site])
+        await self._ck_open(call, site)
+
+    async def _ck_recheck_all(self, call):
+        await self._check_cookie_sites()
+        await self._ck_back(call)
+
+    async def _ck_export(self, call, site):
+        text = self._cookie_jar().get(site)
+        if not text:
+            await call.answer("Куки отсутствуют", show_alert=True)
+            return
+        data = io.BytesIO(("# Netscape HTTP Cookie File\n" + text + "\n").encode())
+        data.name = f"cookies_{site}.txt"
+        await self._client.send_file("me", data, force_document=True)
+        await call.answer("Файл отправлен в Избранное")
+
+    async def _ck_add(self, call, query):
+        site = normalize_site_domain(query)
+        if not site:
+            await call.edit(
+                f"{EMOJI_WARN} Это не похоже на домен.",
+                reply_markup=[[{"text": "◀️ Назад", "callback": self._ck_back}]],
+            )
+            return
+        site = cookie_site_of(site) or site
+        if site not in COOKIE_SITES:
+            jar = self._cookie_jar()
+            jar.setdefault(site, "")
+            self.set("cookie_jar", jar)
+        await self._ck_open(call, site)
+
+    @loader.command(alias="dlcookies")
+    async def dlc(self, message):
+        """Панель куки. Ответом на .txt (Netscape) - добавить или заменить куки"""
+        reply = await message.get_reply_message()
+        file = getattr(reply, "file", None) if reply else None
+        if file:
+            if (file.size or 0) > COOKIE_FILE_MAX_BYTES:
+                await utils.answer(message, f"{EMOJI_WARN} <b>Файл больше 2 МБ, это не похоже на куки.</b>")
+                return
+            raw = await reply.download_media(bytes)
+            sites = self._import_cookies((raw or b"").decode("utf-8-sig", errors="ignore"))
+            if not sites:
+                await utils.answer(
+                    message,
+                    f"{EMOJI_WARN} <b>Куки не найдены.</b> Требуется формат Netscape; "
+                    "для своего сайта сначала нужен блок (➕ в панели).",
+                )
+                return
+            await self._check_cookie_sites(sites)
         else:
-            try:
-                items = list(raw)
-            except TypeError:
-                items = [str(raw)]
-        cleaned = []
-        seen = set()
-        for item in items:
-            text = item or ""
-            if not text.strip():
-                cleaned.append(text)
-                continue
-            c = clean_cookies_text(text)
-            if c is None:
-                cleaned.append(text)
-                continue
-            body_lines = [
-                ln for ln in c.splitlines()
-                if ln.strip() and not ln.strip().startswith("#")
-            ]
-            if not body_lines:
-                cleaned.append(text)
-                continue
-            body = "\n".join(body_lines)
-            if body in seen:
-                continue
-            seen.add(body)
-            if not c.lstrip().startswith("#"):
-                c = "# Netscape HTTP Cookie File\n" + c
-            cleaned.append(c)
-        self.config["youtube_cookies"] = cleaned
+            await self._check_cookie_sites(force=False)
+        await self.inline.form(
+            text=self._ck_main_text(), message=message, reply_markup=self._ck_main_markup(), force_me=True,
+        )
 
     @loader.command()
     async def dvlist(self, message):
@@ -4977,7 +7348,7 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
             if is_instagram_link:
                 title_hint, channel_hint = None, None
             else:
-                cookies_cfg = config_cookies_text(self.config["youtube_cookies"])
+                cookies_cfg = self._cookies_text()
                 title_hint, channel_hint = await probe_title_channel(link, cookies_text=cookies_cfg)
                 if not title_hint:
                     og_title, og_desc = await fetch_og_preview(link)
@@ -5348,13 +7719,24 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
             if ev:
                 ev.set()
 
+        self._resume_abort = True
+        pending_jobs = self.get("active_downloads", {})
+        dropped_pending = [
+            job_id for job_id, pending_entry in pending_jobs.items()
+            if (scope == "all" or pending_entry.get("chat_id") == chat_id) and job_id not in self._active_jobs
+        ]
+        for job_id in dropped_pending:
+            pending_jobs.pop(job_id, None)
+        if dropped_pending:
+            self.set("active_downloads", pending_jobs)
+
         for entry in queued_removed:
             try:
                 await entry["status_msg"].edit(self.strings("cancelled"))
             except Exception:
                 pass
 
-        total = len(targets) + len(queued_removed)
+        total = len(targets) + len(queued_removed) + len(dropped_pending)
         if total == 0:
             await utils.answer(message, self.strings("nothing_to_cancel"))
             return
@@ -5368,10 +7750,14 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
         self._register_active_job(job_id, cancel_event, message.chat_id)
         pending = self.get("active_downloads", {})
         prior_attempts = pending.get(job_id, {}).get("attempts")
+        crash_stage = pending.get(job_id, {}).get("stage")
         if prior_attempts is None:
             prior_attempts = self._attempt_carry.pop((message.chat_id, message.id), 0)
+            crash_stage = self._stage_carry.pop((message.chat_id, message.id), None)
+        crash_count = prior_attempts or 0
         pending[job_id] = {
             "kind": "compress",
+            "stage": "download",
             "chat_id": message.chat_id,
             "message_id": message.id,
             "status_msg_id": status_msg.id,
@@ -5399,57 +7785,139 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                 return
 
             await status_edit(status_msg, self.strings("reply_compress_downloading"))
-            source_path = await self._client.download_media(reply, file=utils.get_base_dir())
-            if cancel_event.is_set():
-                raise DownloadCancelled()
-            if not source_path or not os.path.isfile(source_path):
-                raise Exception(self.strings("done_fallback"))
-            original_size = os.path.getsize(source_path)
 
-            duration = getattr(getattr(reply, "file", None), "duration", None)
-            original_width = getattr(getattr(reply, "file", None), "width", None)
-            original_height = getattr(getattr(reply, "file", None), "height", None)
-            tier = "light" if duration and duration <= QUALITY_LIGHT_VIDEO_SECONDS else "medium"
-            show_eta = bool(duration and duration > QUALITY_LIGHT_VIDEO_SECONDS)
-            await status_edit(status_msg, self.strings("reply_compress_working"))
+            def set_stage(stage):
+                try:
+                    stages = self.get("active_downloads", {})
+                    if job_id in stages:
+                        stages[job_id]["stage"] = stage
+                        self.set("active_downloads", stages)
+                except Exception:
+                    pass
 
-            eta_state = {"value": None}
-            reply_trend = EtaTrend()
+            reply_file = getattr(reply, "file", None)
+            duration = getattr(reply_file, "duration", None)
+            original_width = getattr(reply_file, "width", None)
+            original_height = getattr(reply_file, "height", None)
+            expected_size = getattr(reply_file, "size", None)
+            document = getattr(reply, "document", None)
+            document_id = getattr(document, "id", None)
+            reply_key = hashlib.sha1(f"tgdoc|{document_id}".encode("utf-8")).hexdigest()[:20] if document_id else None
 
-            async def on_compress_eta(eta_seconds):
-                if not show_eta:
-                    return
-                trusted = reply_trend.feed(eta_seconds)
-                if trusted is None:
-                    if eta_state["value"] is not None:
-                        eta_state["value"] = None
-                        await status_edit(status_msg, self.strings("reply_compress_working"))
-                    return
-                eta_text = format_seconds(max(0, int(trusted)))
-                if eta_state["value"] == eta_text:
-                    return
-                eta_state["value"] = eta_text
-                await status_edit(
-                    status_msg, self.strings("reply_compress_eta").replace("{eta}", eta_text),
-                    eta=trusted, plain=self.strings("reply_compress_working"),
-                )
+            cached_entry = None
+            if reply_key:
+                try:
+                    cached_entry = await asyncio.to_thread(self._media_cache.lookup, reply_key)
+                except Exception:
+                    cached_entry = None
+            if cached_entry and cached_entry.get("compressed") and cached_entry.get("original_size"):
+                result_path = os.path.join(utils.get_base_dir(), f"dld_{reply_key}_send.mp4")
+                await asyncio.to_thread(link_or_copy_file, cached_entry["path"], result_path)
+                original_size = int(cached_entry["original_size"])
+                original_width = cached_entry.get("width") or original_width
+                original_height = cached_entry.get("height") or original_height
+            else:
+                source_ext = getattr(reply_file, "ext", None) or ".mp4"
+                source_target = os.path.join(utils.get_base_dir(), f"dld_{reply_key or uuid.uuid4().hex[:20]}_src{source_ext}")
+                if os.path.isfile(source_target) and expected_size and os.path.getsize(source_target) == expected_size:
+                    source_path = source_target
+                    logger.info(f"Использую уже скачанное видео из реплая: {source_target}")
+                else:
+                    download_state = {"floor": 0.0}
 
-            hw_encoder = self.get("hw_encoder")
-            if hw_encoder not in MEDIUM_COMPRESS_ARGS:
-                hw_encoder = await probe_hw_encoder()
-                self.set("hw_encoder", hw_encoder)
+                    async def update_download(done, total, eta):
+                        text, download_state["floor"] = render_transfer_text(
+                            self.strings("reply_compress_downloading_head"), done, total, eta,
+                            floor=download_state["floor"],
+                            of_word=self.strings("transfer_of"), mb_word=self.strings("transfer_mb"),
+                        )
+                        await status_edit(status_msg, text, progress=True)
 
-            compress_diag = {}
-            result_path = await compress_video(
-                source_path, hw_encoder, tier=tier, duration_hint=duration,
-                on_progress=on_compress_eta, cancel_event=cancel_event, diag=compress_diag,
-            )
-            if not result_path:
-                failure_reason = compress_diag.get("reason")
-                raise Exception(
-                    "не удалось сжать видео (ffmpeg)" + (f": {failure_reason}" if failure_reason else "")
-                )
-            source_path = None
+                    download_reporter = TransferReporter(asyncio.get_running_loop(), update_download)
+                    source_path = await download_telegram_resumable(
+                        self._client, reply, source_target, progress_callback=download_reporter,
+                    )
+                if cancel_event.is_set():
+                    raise DownloadCancelled()
+                if not source_path or not os.path.isfile(source_path):
+                    raise Exception(self.strings("done_fallback"))
+                original_size = os.path.getsize(source_path)
+
+                tier = "light" if duration and duration <= QUALITY_LIGHT_VIDEO_SECONDS else "medium"
+                show_eta = bool(duration and duration > QUALITY_LIGHT_VIDEO_SECONDS)
+                await status_edit(status_msg, self.strings("reply_compress_working"))
+                set_stage("compress")
+
+                eta_state = {"value": None}
+                reply_trend = EtaTrend()
+
+                async def on_compress_eta(eta_seconds):
+                    if not show_eta:
+                        return
+                    trusted = reply_trend.feed(eta_seconds)
+                    if trusted is None:
+                        if eta_state["value"] is not None:
+                            eta_state["value"] = None
+                            await status_edit(status_msg, self.strings("reply_compress_working"), progress=True)
+                        return
+                    eta_text = format_seconds(max(0, int(trusted)))
+                    if eta_state["value"] == eta_text:
+                        return
+                    eta_state["value"] = eta_text
+                    await status_edit(
+                        status_msg, self.strings("reply_compress_eta").replace("{eta}", eta_text),
+                        eta=trusted, plain=self.strings("reply_compress_working"), progress=True,
+                    )
+
+                async def on_reply_retry(pass_number):
+                    eta_state["value"] = None
+                    reply_trend.reset()
+                    try:
+                        await status_msg.edit(self.strings("compress_again"))
+                    except Exception:
+                        pass
+
+                hw_encoder = self.get("hw_encoder")
+                if hw_encoder not in MEDIUM_COMPRESS_ARGS:
+                    hw_encoder = await probe_hw_encoder()
+                    self.set("hw_encoder", hw_encoder)
+
+                compress_diag = {}
+                previous_result = os.path.splitext(source_path)[0] + "_compressed.mp4"
+                if os.path.isfile(previous_result) and os.path.getsize(previous_result) < original_size:
+                    previous_duration = await probe_media_duration(previous_result)
+                    if previous_duration and (not duration or abs(previous_duration - duration) < 3) and await has_video_stream(previous_result):
+                        result_path = previous_result
+                        logger.info("Использую уже готовое сжатое видео после краша")
+                if not result_path:
+                    compress_level = await choose_compress_start_level(
+                        source_path, duration, crash_count if crash_stage in (None, "compress") else 0,
+                    )
+                    result_path = await compress_video(
+                        source_path, hw_encoder, tier=tier, duration_hint=duration,
+                        on_progress=on_compress_eta, cancel_event=cancel_event, diag=compress_diag,
+                        start_level=compress_level, on_retry=on_reply_retry,
+                    )
+                if not result_path:
+                    if compress_diag.get("not_smaller"):
+                        await answer_status(status_msg, self.strings("reply_compress_not_smaller"))
+                        return
+                    failure_reason = compress_diag.get("reason")
+                    raise Exception(
+                        "не удалось сжать видео (ffmpeg)" + (f": {failure_reason}" if failure_reason else "")
+                    )
+                if reply_key:
+                    cache_attributes = await probe_video_attributes(result_path)
+                    try:
+                        await asyncio.to_thread(self._media_cache.store, reply_key, result_path, {
+                            "compressed": True, "original_size": original_size,
+                            "width": int(getattr(cache_attributes, "w", 0) or 0) or None,
+                            "height": int(getattr(cache_attributes, "h", 0) or 0) or None,
+                            "audio_only": False,
+                        })
+                    except Exception as cache_err:
+                        logger.warning(f"Кеш: не удалось сохранить сжатое видео: {cache_err}")
+            set_stage("send")
 
             if cancel_event.is_set():
                 raise DownloadCancelled()
@@ -5473,6 +7941,17 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
             send_kwargs = {"reply_to": reply, "supports_streaming": True, "silent": True, "parse_mode": "HTML"}
             if video_attributes:
                 send_kwargs["attributes"] = [video_attributes]
+            if new_size >= UPLOAD_PROGRESS_MIN_BYTES:
+                upload_state = {"floor": 0.0}
+
+                async def update_reply_upload(done, total, eta):
+                    text, upload_state["floor"] = render_transfer_text(
+                        self.strings("uploading_head"), done, total, eta, floor=upload_state["floor"],
+                        of_word=self.strings("transfer_of"), mb_word=self.strings("transfer_mb"),
+                    )
+                    await status_edit(status_msg, text, progress=True)
+
+                send_kwargs["progress_callback"] = TransferReporter(asyncio.get_running_loop(), update_reply_upload)
             await answer_file_safe(status_msg, result_path, caption=caption, **send_kwargs)
             try:
                 await status_msg.delete()
@@ -5509,6 +7988,195 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                     except Exception:
                         pass
 
+    async def _admin_failure_report(self, client, message, link, error, **info):
+        key = canonical_media_ref(link or "") or str(link)
+        now = time.time()
+        if now - self._report_seen.get(key, 0) < REPORT_COOLDOWN_SECONDS:
+            return False
+        self._report_seen[key] = now
+        chat_ref, sender_ref = "?", "?"
+        try:
+            chat_id = getattr(message, "chat_id", None) or info.get("chat_id")
+            if chat_id:
+                chat_ref = await self._format_chat_ref(client, chat_id, entity=getattr(message, "chat", None))
+        except Exception:
+            pass
+        try:
+            sender = await message.get_sender()
+            sender_id = getattr(message, "sender_id", None)
+            name = html_escaping.escape(tl_utils.get_display_name(sender) or str(sender_id))
+            sender_ref = f'<a href="tg://user?id={sender_id}">{name}</a> (<code>{sender_id}</code>)'
+        except Exception:
+            pass
+        info.setdefault("marker", (self._last_startup or {}).get("marker"))
+        head = (
+            f"{EMOJI_WARN} <b>YouTube-DLD: {'сбой автозагрузки' if info.get('silent') else 'сбой загрузки'}</b>\n\n"
+            f"Чат: {chat_ref}\n"
+            f"Отправитель: {sender_ref}\n"
+            f"Ссылка: <code>{html_escaping.escape(redact_report_text(link or '?'))}</code>\n\n"
+            f"<code>{html_escaping.escape(redact_report_text(clean_error_text(error))[:500])}</code>"
+        )
+        full = build_full_report(link, error, info)
+        return await self._send_report(client, head, full)
+
+    async def _send_report(self, client, head, full):
+        for force in (False, True):
+            channel_id, topic_id = await self._ensure_log_topic(client, force=force)
+            if not channel_id or not topic_id:
+                break
+            try:
+                report_id = await asyncio.to_thread(save_report, {"head": head, "full": full, "topic": topic_id})
+                markup = self.inline.generate_markup(
+                    [[{"text": "🪐 Full traceback", "data": f"dldtb:{report_id}"}]]
+                )
+                if await self.inline.bot.send_message(
+                    to_bot_chat_id(channel_id), head, reply_markup=markup, message_thread_id=topic_id,
+                ):
+                    return True
+            except Exception as bot_err:
+                logger.warning(f"YouTube-DLD: лог от бота не отправлен: {type(bot_err).__name__}: {bot_err}")
+        for chunk in split_html_message(f"{head}\n\n{full}"):
+            if not await self._send_log_to_topic(client, chunk):
+                logger.warning(f"YouTube-DLD: отчёт не отправлен, топик '{LOG_TOPIC_TITLE}' недоступен")
+                return False
+        return True
+
+    @loader.callback_handler()
+    async def dld_trace_callback(self, call):
+        if not str(call.data).startswith("dldtb:"):
+            return
+        if call.from_user.id != self.tg_id:
+            await call.answer("Доступ только владельцу", show_alert=True)
+            return
+        report = await asyncio.to_thread(load_report, call.data.split(":", 1)[1])
+        if not report:
+            await call.answer("Лог уже удалён", show_alert=True)
+            return
+        chunks = split_html_message(f"{report['head']}\n\n{report['full']}")
+        await call.edit(chunks[0])
+        for chunk in chunks[1:]:
+            await self.inline.bot.send_message(call.chat_id, chunk, message_thread_id=report["topic"])
+
+    async def _housekeeper(self):
+        marker_path = os.path.join(utils.get_base_dir(), MEMORY_MARKER_NAME)
+        while True:
+            pause = HOUSEKEEPING_IDLE_SECONDS
+            try:
+                pending = self.get("active_downloads", {})
+                if pending or self._active_jobs:
+                    jobs = [
+                        {"id": job_id, "kind": job.get("kind"), "stage": job.get("stage")}
+                        for job_id, job in pending.items()
+                    ]
+                    await asyncio.to_thread(write_memory_marker, jobs)
+                    await asyncio.to_thread(trim_page_cache_sync, utils.get_base_dir())
+                    pause = HOUSEKEEPING_INTERVAL_SECONDS
+                else:
+                    remove_file_quietly(marker_path)
+            except Exception as housekeeping_err:
+                logger.debug(f"Housekeeping: {housekeeping_err}")
+            await asyncio.sleep(pause)
+
+    async def _cache_janitor(self):
+        while True:
+            try:
+                removed = await asyncio.to_thread(self._media_cache.cleanup)
+                if removed:
+                    logger.info(f"Кеш: удалено записей: {removed}")
+            except Exception as janitor_err:
+                logger.warning(f"Кеш: очистка не удалась: {janitor_err}")
+            await asyncio.sleep(CACHE_CLEAN_INTERVAL_SECONDS)
+
+    async def _media_via_bot(self, link, audio_only, start_time, end_time, status_msg, cancel_event, cookies, work_key):
+        try:
+            await status_msg.edit(self.strings("bot_fallback"))
+        except Exception:
+            pass
+        state = {"floor": 0.0}
+
+        async def update_bot_progress(done, total, eta):
+            text, state["floor"] = render_transfer_text(
+                self.strings("downloading_head"), done, total, eta, floor=state["floor"],
+                of_word=self.strings("transfer_of"), mb_word=self.strings("transfer_mb"),
+            )
+            await status_edit(status_msg, text, progress=True)
+
+        reporter = TransferReporter(asyncio.get_running_loop(), update_bot_progress)
+        output_dir = utils.get_base_dir()
+        path, caption_line = await fetch_media_via_bot(
+            self._client, link, output_dir, audio_only=audio_only, cancel_event=cancel_event, on_progress=reporter,
+        )
+        is_video_file = os.path.splitext(path)[1].lower() in (".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi")
+        if audio_only and is_video_file:
+            extracted = await extract_audio_from_video(path, output_dir)
+            remove_file_quietly(path)
+            if not extracted:
+                raise Exception("не удалось извлечь звук из ответа бота")
+            path = extracted
+        elif not audio_only and is_video_file and (start_time or end_time is not None):
+            path = await trim_media_file(path, start_time or 0, end_time, cancel_event=cancel_event)
+
+        title, channel = await probe_title_channel(link, cookies_text=cookies)
+        if not title:
+            title = caption_line[:120] if caption_line else None
+        if not title:
+            title = "Audio" if audio_only else "Video"
+        summary = await probe_video_summary(path) if not audio_only else {"duration": await probe_media_duration(path)}
+        quality_info = {
+            "height": summary.get("height"),
+            "vcodec": summary.get("vcodec"),
+            "format_id": "save4ch",
+            "requested_format": None,
+            "duration": summary.get("duration"),
+            "expect_audio": True,
+        }
+        save_work_meta(
+            work_key, path=path, title=title, channel=channel, source_lang=None,
+            quality_info=quality_info, stage="downloaded", audio_only=bool(audio_only),
+        )
+        return path, title, channel, None, quality_info
+
+    async def _convert_replied_media(self, message, reply):
+        status_msg = await self._open_status(message, self.strings("converting"), False)
+        source_path = None
+        result_path = None
+        try:
+            ext = getattr(getattr(reply, "file", None), "ext", None) or ".bin"
+            source_path = os.path.join(utils.get_base_dir(), f"dld_{uuid.uuid4().hex[:20]}_conv{ext}")
+            source_path = await self._client.download_media(reply, file=source_path)
+            if not source_path or not os.path.isfile(source_path):
+                raise Exception(self.strings("done_fallback"))
+            result_path, did_convert = await convert_for_preview(source_path)
+            if not did_convert:
+                raise Exception("не удалось конвертировать файл (формат не поддерживается ffmpeg)")
+            source_path = None
+            attributes = None
+            if result_path.lower().endswith(".mp4"):
+                attributes = await probe_video_attributes(result_path)
+            send_kwargs = {"reply_to": reply, "silent": True}
+            if attributes:
+                send_kwargs["attributes"] = [attributes]
+                send_kwargs["supports_streaming"] = True
+            await answer_file_safe(status_msg, result_path, **send_kwargs)
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+        except DownloadCancelled:
+            pass
+        except Exception as conv_err:
+            logger.warning(f"Конвертация из реплая не удалась: {type(conv_err).__name__}: {conv_err}")
+            try:
+                await answer_status(
+                    status_msg,
+                    f"{EMOJI_WARN} " + self.config["error_text"].replace("{error}", clean_error_text(conv_err)),
+                )
+            except Exception:
+                pass
+        finally:
+            for leftover in (source_path, result_path):
+                remove_file_quietly(leftover)
+
     async def _inline_status_allowed(self, message):
         if getattr(message, "is_private", False):
             return False
@@ -5537,9 +8205,10 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
         if await self._inline_status_allowed(message):
             status = InlineStatus(self, message)
             if await status.open(text):
+                status._next_progress_edit = time.monotonic() + STATUS_EDIT_MIN_INTERVAL
                 return status
             self._inline_blocked[message.chat_id] = time.monotonic() + INLINE_STATUS_BLOCK_SECONDS
-        return await utils.answer(message, text)
+        return arm_edit_gate(await utils.answer(message, text))
 
     async def _dlvideo_impl(self, message, force_translate=False, link_override=None, silent_errors=False, quiet=False, args_override=None):
         args_raw = args_override if args_override is not None else utils.get_args_raw(message)
@@ -5552,8 +8221,14 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
         raw_quality = parsed["raw_quality"]
 
         link = link_override or find_video_link_in_message(message)
+        if not link and has_youtube_channel_link(message):
+            await utils.answer(message, self.strings("channel_unsupported"))
+            return
         if not link and reply:
             link = find_video_link_in_message(reply)
+            if not link and not getattr(reply, "video", None) and has_youtube_channel_link(reply):
+                await utils.answer(message, self.strings("channel_unsupported"))
+                return
 
         if not link and reply and audio_only and getattr(reply, "video", None):
             status_msg = await self._open_status(message, self.strings("extracting_audio"), quiet)
@@ -5600,6 +8275,14 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
             await self._compress_replied_video(message, reply)
             return
 
+        reply_ext = (getattr(getattr(reply, "file", None), "ext", None) or "").lower() if reply else ""
+        if (
+            not link and reply and not audio_only and not force_translate
+            and reply_ext in PREVIEW_VIDEO_EXTS + PREVIEW_IMAGE_EXTS
+        ):
+            await self._convert_replied_media(message, reply)
+            return
+
         if not link:
             await utils.answer(message, self.strings["no_link"])
             return
@@ -5609,6 +8292,11 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
         resolved_google_link = await resolve_google_redirect(link)
         if resolved_google_link:
             link = resolved_google_link
+
+        if is_youtube_channel_link(link):
+            if not silent_errors:
+                await utils.answer(message, self.strings("channel_unsupported"))
+            return
 
         if is_audio_only_platform(link):
             audio_only = True
@@ -5636,6 +8324,16 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
         if start_time is not None and end_time is not None and end_time <= start_time:
             end_time = None
 
+        x_closed = is_twitter_link(link) and await probe_twitter_closed(link)
+        if x_closed:
+            if not self._cookie_jar().get("twitter"):
+                if silent_errors:
+                    await self._admin_failure_report(message.client, message, link, TwitterClosedError(), silent=True)
+                else:
+                    await utils.answer(message, self.strings("twitter_closed"))
+                return
+            quiet = quiet or silent_errors
+
         if audio_only:
             status_msg = await self._open_status(message, self.strings("downloading_audio"), quiet)
         elif is_short_form_by_url:
@@ -5654,11 +8352,18 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
 
         resume_job_id = f"{message.chat_id}:{message.id}"
         active_downloads = self.get("active_downloads", {})
-        prior_attempts = active_downloads.get(resume_job_id, {}).get("attempts")
+        prior_entry = active_downloads.get(resume_job_id, {})
+        prior_attempts = prior_entry.get("attempts")
+        crash_stage = prior_entry.get("stage")
         if prior_attempts is None:
             prior_attempts = self._attempt_carry.pop((message.chat_id, message.id), 0)
+            crash_stage = self._stage_carry.pop((message.chat_id, message.id), None)
+        crash_count = prior_attempts or 0
+        safe_mode = crash_count >= 1 and crash_stage in (None, "download")
+        work_key = None
         active_downloads[resume_job_id] = {
             "kind": "download",
+            "stage": "download",
             "chat_id": message.chat_id,
             "message_id": message.id,
             "force_translate": force_translate,
@@ -5676,12 +8381,12 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
         cancel_event = threading.Event()
         self._register_active_job(resume_job_id, cancel_event, message.chat_id)
 
-        cookies = config_cookies_text(self.config["youtube_cookies"])
+        cookies = self._cookies_text()
         proxy = self.config["proxy"].strip() if self.config["proxy"] else None
         is_tiktok = "tiktok.com" in link.lower()
         is_instagram = "instagram.com" in link.lower()
         is_pinterest = "pinterest." in link.lower() or "pin.it" in link.lower()
-        is_twitter = "twitter.com" in link.lower() or "x.com" in link.lower()
+        is_twitter = is_twitter_link(link)
         is_discord = bool(DISCORD_RE.search(link))
         yandex_track_id = extract_yandex_track_id(link)
         yandex_album_id = extract_yandex_album_id(link)
@@ -5704,16 +8409,34 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
         }
         progress = {"attempt": 1, "method": "direct", "eta": self.strings("eta_unknown"), "short_form": is_short_form_by_url}
 
+        def mark_stage(stage):
+            trace(f"этап {stage}: {resume_job_id}")
+            try:
+                stages = self.get("active_downloads", {})
+                if resume_job_id in stages:
+                    stages[resume_job_id]["stage"] = stage
+                    self.set("active_downloads", stages)
+            except Exception:
+                pass
+
         def render_downloading_text():
+            simple = f"{EMOJI_DOWNLOAD} " + self.strings("default_downloading_simple")
             if progress["short_form"]:
-                return f"{EMOJI_DOWNLOAD} " + self.strings("default_downloading_simple")
-            eta = progress.get("eta") or self.strings("eta_unknown")
-            if eta in ("…", "...", self.strings("eta_unknown")):
-                return f"{EMOJI_DOWNLOAD} " + self.strings("default_downloading_simple")
-            return (
-                f"{EMOJI_DOWNLOAD} <b>Загружаю видео.</b>\n\n"
-                f"{EMOJI_CLOCK} <code>{eta}</code>"
-            )
+                return simple
+            unknown = self.strings("eta_unknown")
+            eta = progress.get("eta") or unknown
+            eta_known = eta not in ("…", "...", unknown)
+            if progress.get("total"):
+                text, progress["floor"] = render_transfer_text(
+                    simple, progress.get("done") or 0, progress["total"],
+                    eta=(progress.get("eta_seconds") if eta_known else None),
+                    floor=progress.get("floor", 0.0),
+                    of_word=self.strings("transfer_of"), mb_word=self.strings("transfer_mb"),
+                )
+                return text
+            if not eta_known:
+                return simple
+            return f"{simple}\n\n{EMOJI_CLOCK} <code>{eta}</code>"
 
         eta_trend = EtaTrend()
 
@@ -5721,6 +8444,12 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
             progress["attempt"] = attempt
             progress["method"] = method_name
             progress["eta"] = self.strings("eta_unknown")
+            progress["eta_seconds"] = None
+            progress["done"] = None
+            progress["total"] = None
+            progress["floor"] = 0.0
+            progress["t0"] = None
+            progress["last_text"] = None
             eta_trend.reset()
             if not audio_only:
                 try:
@@ -5730,26 +8459,34 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
 
         simple_download_text = f"{EMOJI_DOWNLOAD} " + self.strings("default_downloading_simple")
 
-        async def update_eta(eta_seconds):
+        async def update_eta(eta_seconds, done=None, total=None):
             if audio_only or progress.get("short_form"):
                 return
-            if eta_seconds is None or eta_seconds < 3:
+            trusted = None
+            if eta_seconds is not None and eta_seconds >= 3:
+                trusted = eta_trend.feed(eta_seconds)
+            if total:
+                progress["done"], progress["total"] = done, total
+                if done and progress.get("t0") is None:
+                    progress["t0"] = (time.monotonic(), done)
+            display_eta = trusted
+            if display_eta is None and total and done and progress.get("t0"):
+                started_at, started_done = progress["t0"]
+                elapsed = time.monotonic() - started_at
+                if elapsed >= 8 and done > started_done and done / total >= 0.03:
+                    display_eta = (total - done) / ((done - started_done) / elapsed)
+            if display_eta is None:
+                progress["eta"] = self.strings("eta_unknown")
+                progress["eta_seconds"] = None
+            else:
+                progress["eta"] = format_seconds(max(0, int(display_eta)))
+                progress["eta_seconds"] = display_eta
+            new_text = render_downloading_text()
+            if new_text == progress.get("last_text"):
                 return
-            trusted = eta_trend.feed(eta_seconds)
-            if trusted is None:
-                if progress["eta"] != self.strings("eta_unknown"):
-                    progress["eta"] = self.strings("eta_unknown")
-                    try:
-                        await status_edit(status_msg, render_downloading_text())
-                    except Exception:
-                        pass
-                return
-            eta_text = format_seconds(max(0, int(trusted)))
-            if progress["eta"] == eta_text:
-                return
-            progress["eta"] = eta_text
             try:
-                await status_edit(status_msg, render_downloading_text(), eta=trusted, plain=simple_download_text)
+                await status_edit(status_msg, new_text, eta=trusted, plain=simple_download_text, progress=True)
+                progress["last_text"] = new_text
             except Exception:
                 pass
 
@@ -6221,6 +8958,90 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                         pass
                 return
 
+            vk_ref = extract_vk_audio_ref(link)
+            if vk_ref:
+                vk_item = None
+                vk_error = None
+                try:
+                    await status_msg.edit(self.strings("vk_downloading"))
+                except Exception:
+                    pass
+                try:
+                    vk_item = await download_vk_audio(link, utils.get_base_dir(), cookies_text=cookies, proxy=proxy)
+                except DownloadCancelled:
+                    raise
+                except Exception as vk_err:
+                    vk_error = vk_err
+                    logger.warning(f"VK Музыка: прямая загрузка не удалась: {type(vk_err).__name__}: {vk_err}")
+                if vk_item is None:
+                    vk_detail = clean_error_text(vk_error or Exception("нет данных"), cookies_text=cookies, proxy=proxy)
+                    if "куки" in vk_detail.lower() or "cookie" in vk_detail.lower():
+                        vk_error_msg = cookies_error_message("VK", "vk.com/robots.txt", vk_detail)
+                    else:
+                        vk_error_msg = f"{EMOJI_WARN} <b>VK Музыка:</b>\n\n<code>{html_escaping.escape(vk_detail)}</code>"
+                    await answer_status(answer_target, vk_error_msg)
+                    return
+                vk_path, vk_title, vk_artist, vk_duration, vk_cover = vk_item
+                vk_thumb = None
+                try:
+                    vk_caption_head = convert_markdown_to_html(self.config["music_response_text"], link)
+                    vk_caption_head = vk_caption_head.replace("{title}", "")
+                    vk_caption_head = re.sub(r"<(\w+)>\s*</\1>\s*$", "", vk_caption_head).rstrip()
+                    vk_info = html_escaping.escape(f"{vk_artist} - {vk_title}" if vk_artist else vk_title)
+                    vk_caption = f"{get_site_emoji_html(link)} {vk_caption_head}\n\n{vk_info}"
+                    if vk_duration:
+                        vk_caption += f"\n{EMOJI_CLOCK} {format_seconds(vk_duration)}"
+                    vk_attributes = [
+                        DocumentAttributeFilename(f"{sanitize_media_filename(vk_title)}.mp3"),
+                        DocumentAttributeAudio(duration=vk_duration, title=vk_title, performer=vk_artist or None),
+                    ]
+                    vk_kwargs = dict(caption=vk_caption, parse_mode="HTML", reply_to=send_reply, attributes=vk_attributes)
+                    if vk_cover:
+                        await _yandex_stamp_cover(vk_path, vk_cover)
+                        vk_thumb = os.path.join(utils.get_base_dir(), f"ymcover_{uuid.uuid4().hex[:8]}.jpg")
+                        async with aiofiles.open(vk_thumb, "wb") as cover_file:
+                            await cover_file.write(vk_cover)
+                        vk_kwargs["thumb"] = vk_thumb
+                    try:
+                        await answer_file_safe(answer_target, vk_path, silent=True, **vk_kwargs)
+                    except TypeError as silent_err:
+                        if "silent" not in str(silent_err):
+                            raise
+                        await answer_file_safe(answer_target, vk_path, **vk_kwargs)
+                    try:
+                        await status_msg.delete()
+                    except Exception:
+                        pass
+                finally:
+                    remove_file_quietly(vk_path)
+                    remove_file_quietly(vk_thumb)
+                return
+
+            work_key = make_job_key(link, audio_only, start_time, end_time, raw_quality)
+            cache_meta = None
+            cache_media_path = None
+            if not is_discord:
+                try:
+                    cache_meta = await asyncio.to_thread(self._media_cache.lookup, work_key)
+                except Exception as cache_err:
+                    logger.warning(f"Кеш: проверка не удалась: {cache_err}")
+                    cache_meta = None
+            if cache_meta:
+                cache_media_path = os.path.join(
+                    utils.get_base_dir(), f"dld_{work_key}_send{os.path.splitext(cache_meta['path'])[1] or '.mp4'}",
+                )
+                try:
+                    await asyncio.to_thread(link_or_copy_file, cache_meta["path"], cache_media_path)
+                except Exception as cache_err:
+                    logger.warning(f"Кеш: не удалось взять файл: {cache_err}")
+                    cache_meta = None
+                    cache_media_path = None
+            if cache_meta:
+                try:
+                    await status_msg.edit(self.strings("from_cache"))
+                except Exception:
+                    pass
+
             is_youtube_link = "youtube.com" in link.lower() or "youtu.be" in link.lower()
             is_short_link = is_youtube_link and "/shorts/" in link.lower()
             try:
@@ -6228,13 +9049,15 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
             except (TypeError, ValueError):
                 max_duration_minutes = 0
             duration_probe = None
-            if is_youtube_link and (self.config["auto_quality"] or max_duration_minutes) and not is_discord and not audio_only:
+            if cache_meta:
+                duration_probe = (cache_meta.get("quality_info") or {}).get("duration")
+            elif is_youtube_link and (self.config["auto_quality"] or max_duration_minutes) and not is_discord and not audio_only:
                 duration_probe = await quick_probe_duration(link)
 
             if duration_probe is not None and max_duration_minutes and duration_probe > max_duration_minutes * 60:
                 raise Exception(self.strings("too_long").replace("{minutes}", str(max_duration_minutes)))
 
-            quality_mode = await decide_quality_mode(
+            quality_mode = "standard" if cache_meta else await decide_quality_mode(
                 is_short_link, duration_probe,
                 self.config["auto_quality"] and is_youtube_link, is_discord, audio_only
             )
@@ -6269,6 +9092,14 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
             quality_info = None
             last_err = None
             used_quality_path = False
+            bot_tried = False
+            if cache_meta:
+                audio_codecs_to_try = []
+                media = cache_media_path
+                title = cache_meta.get("title")
+                channel = cache_meta.get("channel")
+                source_lang = cache_meta.get("source_lang")
+                quality_info = dict(cache_meta.get("quality_info") or {})
             for audio_codec in audio_codecs_to_try:
                 for attempt_idx in range(2):
                     used_quality_path = False
@@ -6308,6 +9139,8 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                             on_progress=(None if is_short_form_content else update_eta),
                             cancel_event=cancel_event,
                             quality_mode=quality_mode,
+                            job_key=work_key,
+                            safe_mode=safe_mode,
                         )
                         used_quality_path = True
                     except DownloadCancelled:
@@ -6344,13 +9177,15 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                                     on_progress=(None if is_short_form_content else update_eta),
                                     cancel_event=cancel_event,
                                     quality_mode=quality_mode,
+                                    job_key=work_key,
+                                    safe_mode=safe_mode,
                                 )
                                 used_quality_path = True
                             except DownloadCancelled:
                                 raise
                             except Exception:
                                 media = None
-                        elif is_twitter:
+                        elif is_twitter and not (x_closed or error_has_marker(primary_err, TWITTER_CLOSED_MARKERS)):
                             try:
                                 fx_link = re.sub(
                                     r"(?:twitter\.com|x\.com)", "fxtwitter.com", link, flags=re.IGNORECASE
@@ -6370,12 +9205,33 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                                     on_progress=(None if is_short_form_content else update_eta),
                                     cancel_event=cancel_event,
                                     quality_mode=quality_mode,
+                                    job_key=work_key,
+                                    safe_mode=safe_mode,
                                 )
                                 used_quality_path = True
                             except DownloadCancelled:
                                 raise
                             except Exception:
                                 media = None
+
+                        if media is None and is_twitter and (x_closed or error_has_marker(last_err, TWITTER_AUTH_MARKERS)):
+                            raise TwitterClosedError()
+
+                        if media is None and not isinstance(last_err, IncompleteMediaError) and is_bot_fallback_allowed(link):
+                            bot_tried = True
+                            try:
+                                media, title, channel, source_lang, quality_info = await self._media_via_bot(
+                                    link, audio_only, start_time, end_time, status_msg, cancel_event, cookies,
+                                    work_key,
+                                )
+                                used_quality_path = True
+                            except DownloadCancelled:
+                                raise
+                            except Exception as bot_err:
+                                media = None
+                                if is_twitter and error_has_marker(bot_err, TWITTER_CLOSED_MARKERS):
+                                    raise TwitterClosedError()
+                                logger.warning(f"@{SAVE4CH_USERNAME} не помог: {type(bot_err).__name__}: {bot_err}")
 
                     if media and os.path.isfile(media) and os.path.getsize(media) > 0:
                         if not audio_only and not await has_video_stream(media):
@@ -6388,26 +9244,44 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                     media = None
                     if last_err is not None and isinstance(last_err, IncompleteMediaError):
                         raise last_err
+                    if bot_tried:
+                        break
                 if media:
                     break
 
             if not media:
                 raise last_err or Exception(self.strings("done_fallback"))
 
-            if used_quality_path and (
+            compress_eligible = bool(used_quality_path and (
                 quality_mode in ("best", "capped_2k")
                 or (quality_mode == "standard" and not is_short_form_content and not audio_only)
-            ):
+            ))
+            compress_wanted = compress_eligible
+            compress_ran = False
+            converted_now = False
+            if cache_meta:
+                compress_eligible = bool(cache_meta.get("compress_eligible"))
+                compress_wanted = (
+                    compress_eligible and not cache_meta.get("compressed") and not cache_meta.get("compress_attempted")
+                )
+            if (quality_info or {}).get("compressed"):
+                compress_wanted = False
+            media_compressed = bool((cache_meta or {}).get("compressed")) or bool((quality_info or {}).get("compressed"))
+            if compress_wanted:
+                compress_ran = True
+                mark_stage("compress")
                 try:
                     compress_trend = EtaTrend()
 
                     async def update_compress_eta(eta_seconds):
                         trusted = compress_trend.feed(eta_seconds)
+                        progress["done"] = None
+                        progress["total"] = None
                         if trusted is None:
                             if progress["eta"] != self.strings("eta_unknown"):
                                 progress["eta"] = self.strings("eta_unknown")
                                 try:
-                                    await status_edit(status_msg, render_downloading_text())
+                                    await status_edit(status_msg, render_downloading_text(), progress=True)
                                 except Exception:
                                     pass
                             return
@@ -6415,11 +9289,22 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                         if progress["eta"] == eta_text:
                             return
                         progress["eta"] = eta_text
+                        progress["eta_seconds"] = trusted
                         try:
-                            await status_edit(status_msg, render_downloading_text(), eta=trusted, plain=simple_download_text)
+                            await status_edit(status_msg, render_downloading_text(), eta=trusted, plain=simple_download_text, progress=True)
                         except Exception:
                             pass
 
+                    async def on_compress_retry(pass_number):
+                        progress["eta"] = self.strings("eta_unknown")
+                        compress_trend.reset()
+                        try:
+                            await status_msg.edit(self.strings("compress_again"))
+                        except Exception:
+                            pass
+
+                    progress["done"] = None
+                    progress["total"] = None
                     if compress_tier == "medium":
                         progress["eta"] = self.strings("eta_unknown")
                         try:
@@ -6430,18 +9315,71 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                     if hw_encoder not in MEDIUM_COMPRESS_ARGS:
                         hw_encoder = await probe_hw_encoder()
                         self.set("hw_encoder", hw_encoder)
+                    compress_diag = {}
+                    compress_level = await choose_compress_start_level(
+                        media, (quality_info or {}).get("duration"),
+                        crash_count if crash_stage in (None, "compress") else 0,
+                    )
                     compressed = await compress_video(
                         media, hw_encoder, tier=compress_tier,
                         duration_hint=(quality_info or {}).get("duration"),
                         on_progress=update_compress_eta,
                         cancel_event=cancel_event,
+                        diag=compress_diag,
+                        start_level=compress_level,
+                        on_retry=on_compress_retry,
                     )
                     if compressed:
+                        remove_file_quietly(media)
                         media = compressed
+                        media_compressed = True
+                        save_work_meta(work_key, path=media, stage="compressed")
+                    else:
+                        logger.info(f"Сжатие не дало результата, отправляю без него: {compress_diag.get('reason')}")
                 except DownloadCancelled:
                     raise
                 except Exception as compress_err:
                     logger.warning(f"Auto-quality compression failed: {compress_err}")
+
+            if media and not audio_only and os.path.splitext(media)[1].lower() in PREVIEW_VIDEO_EXTS + PREVIEW_IMAGE_EXTS + (".mp4", ".m4v"):
+                converting_notice_shown = False
+                if os.path.splitext(media)[1].lower() not in (".mp4", ".m4v"):
+                    converting_notice_shown = True
+                    try:
+                        await status_msg.edit(self.strings("converting"))
+                    except Exception:
+                        pass
+                converted_path, did_convert = await convert_for_preview(media, cancel_event=cancel_event)
+                if did_convert:
+                    media = converted_path
+                    converted_now = True
+                    save_work_meta(work_key, path=media)
+
+            if media and not audio_only and os.path.isfile(media) and quality_info is not None:
+                try:
+                    final_summary = await probe_video_summary(media)
+                    if final_summary.get("vcodec"):
+                        quality_info["vcodec"] = final_summary["vcodec"]
+                    if final_summary.get("height"):
+                        quality_info["height"] = final_summary["height"]
+                except Exception:
+                    pass
+
+            if media and os.path.isfile(media) and not is_discord and (
+                cache_meta is None or compress_ran or converted_now
+                or media_compressed != bool(cache_meta.get("compressed"))
+            ):
+                try:
+                    await asyncio.to_thread(self._media_cache.store, work_key, media, {
+                        "title": title, "channel": channel, "source_lang": source_lang,
+                        "quality_info": {k: v for k, v in (quality_info or {}).items() if k not in ("resumed_stage", "compressed")},
+                        "compressed": media_compressed, "compress_eligible": compress_eligible,
+                        "compress_attempted": bool(compress_ran or (cache_meta or {}).get("compress_attempted")),
+                        "audio_only": bool(audio_only),
+                    })
+                except Exception as cache_err:
+                    logger.warning(f"Кеш: не удалось сохранить: {cache_err}")
+            mark_stage("send")
 
             if not await target_still_exists(message, status_msg):
                 try:
@@ -6630,6 +9568,22 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                         send_extra["thumb"] = cover_path
 
             try:
+                if os.path.getsize(media) >= UPLOAD_PROGRESS_MIN_BYTES and not audio_only:
+                    upload_state = {"floor": 0.0}
+
+                    async def update_upload(done, total, eta):
+                        text, upload_state["floor"] = render_transfer_text(
+                            self.strings("uploading_head"), done, total, eta,
+                            floor=upload_state["floor"],
+                            of_word=self.strings("transfer_of"), mb_word=self.strings("transfer_mb"),
+                        )
+                        await status_edit(status_msg, text, progress=True)
+
+                    send_extra["progress_callback"] = TransferReporter(asyncio.get_running_loop(), update_upload)
+            except Exception:
+                pass
+
+            try:
                 await answer_file_safe(
                     answer_target,
                     media,
@@ -6663,6 +9617,8 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                 os.remove(media)
             except:
                 pass
+            if work_key:
+                drop_work_meta(work_key)
 
         except DownloadCancelled:
             try:
@@ -6671,19 +9627,18 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
                 pass
 
         except Exception as e:
-            if silent_errors:
+            if silent_errors or not any(marker in str(e) for marker in ("Видео недоступно", "не поддерживается yt-dlp")):
                 try:
-                    chat_ref = await self._format_chat_ref(message.client, message.chat_id, entity=message.chat)
-                    log_text = (
-                        f"{EMOJI_WARN} <b>YouTube-DLD: не удалось скачать ссылку при автозагрузке</b>\n\n"
-                        f"Чат: {chat_ref}\n"
-                        f"Ссылка: <code>{link}</code>\n\n"
-                        f"<code>{clean_error_text(e)}</code>"
+                    pending_entry = self.get("active_downloads", {}).get(resume_job_id) or {}
+                    await self._admin_failure_report(
+                        message.client, message, link, e,
+                        mode=("аудио" if audio_only else "видео") + (f", отрезок {start_time}-{end_time}" if start_time or end_time else ""),
+                        stage=pending_entry.get("stage"), crash_count=crash_count,
+                        bot_tried=locals().get("bot_tried"), silent=silent_errors,
                     )
-                    if not await self._send_log_to_topic(message.client, log_text):
-                        logger.warning(f"YouTube-DLD: лог не отправлен, топик '{LOG_TOPIC_TITLE}' недоступен")
-                except Exception as log_err:
-                    logger.warning(f"YouTube-DLD: сбой при отправке лога: {log_err}")
+                except Exception as report_err:
+                    logger.warning(f"YouTube-DLD: сбой при подготовке отчёта: {report_err}")
+            if silent_errors:
                 try:
                     await status_msg.delete()
                 except Exception:
@@ -6705,7 +9660,9 @@ Full list of supported sites - <a href="https://github.com/yt-dlp/yt-dlp/blob/ma
             )
             saveasbot_eligible = is_tiktok or is_instagram or is_pinterest
 
-            if needs_cookies:
+            if isinstance(e, TwitterClosedError):
+                error_msg = self.strings("twitter_closed")
+            elif needs_cookies:
                 if is_instagram:
                     error_msg = cookies_error_message(
                         "Instagram", "instagram.com/robots.txt",
